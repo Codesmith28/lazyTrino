@@ -286,27 +286,31 @@ fn format_response_body(body: &[u8]) -> String {
     }
 }
 
-/// Trino reports "Unsupported Trino column type (X) for Parquet column
-/// ([col, ...] ...)" when the catalog's declared type for a column doesn't
-/// match what a Parquet file actually stores (schema drift). Say which
-/// column to leave out, since the bare message doesn't make that obvious.
-fn with_parquet_mismatch_hint(message: String) -> String {
+/// Extracts the offending column name from Trino's Parquet schema-drift error:
+/// `"Unsupported Trino column type (X) for Parquet column ([col, ...] ...)"`.
+pub fn extract_parquet_mismatch_column(message: &str) -> Option<&str> {
     const MARKER: &str = "Unsupported Trino column type";
     const PATH: &str = "for Parquet column ([";
     if !message.contains(MARKER) {
-        return message;
+        return None;
     }
-    let Some(start) = message.find(PATH).map(|i| i + PATH.len()) else {
-        return message;
-    };
+    let start = message.find(PATH).map(|i| i + PATH.len())?;
     let column = message[start..]
         .split([',', ']'])
         .next()
         .unwrap_or("")
         .trim();
-    if column.is_empty() {
+    (!column.is_empty()).then_some(column)
+}
+
+/// Trino reports "Unsupported Trino column type (X) for Parquet column
+/// ([col, ...] ...)" when the catalog's declared type for a column doesn't
+/// match what a Parquet file actually stores (schema drift). Say which
+/// column to leave out, since the bare message doesn't make that obvious.
+fn with_parquet_mismatch_hint(message: String) -> String {
+    let Some(column) = extract_parquet_mismatch_column(&message) else {
         return message;
-    }
+    };
     format!(
         "{message}\nHint: column \"{column}\" is stored in the data files with a different type than \
          the table schema declares. Select the other columns explicitly (omit \"{column}\") instead of SELECT *."

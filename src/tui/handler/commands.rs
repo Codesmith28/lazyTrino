@@ -246,24 +246,13 @@ pub fn dispatch_command(
             filters,
             fresh,
         } => {
-            // A bare `SELECT *` over this table (Sample, unpartitioned Table
-            // View, or the same text typed in the query bar) fails outright
-            // if any map/row column's Parquet encoding disagrees with the
-            // catalog. Read only the columns that are safe, as filtered
-            // views already do; the query bar shows the rewritten SQL.
-            let query = match &app.screen {
-                Screen::Actions(a)
-                    if a.catalog == catalog && a.schema == schema && a.table == table =>
-                {
-                    let safe = crate::app::safe_select_columns(&app.vertical_schema_cols);
-                    if safe.len() < app.vertical_schema_cols.len() {
-                        queries::star_to_columns(&query, &catalog, &schema, &table, &safe)
-                            .unwrap_or(query)
-                    } else {
-                        query
-                    }
-                }
-                _ => query,
+            // If any column on this table previously failed with a Parquet
+            // schema-drift error, skip those broken columns when expanding
+            // `SELECT *`; otherwise run `SELECT *` so all columns (including
+            // valid `map`/`row` columns) are fetched and rendered.
+            let query = {
+                let safe = app.safe_columns_for_table(&catalog, &schema, &table);
+                queries::star_to_columns(&query, &catalog, &schema, &table, &safe).unwrap_or(query)
             };
             let log_id = if fresh {
                 app.add_query_log(query.clone())
@@ -685,7 +674,7 @@ fn next_page_query(
     {
         return queries::query_page(&res.query_buffer, offset, limit);
     }
-    let safe_columns = crate::app::safe_select_columns(&app.vertical_schema_cols);
+    let safe_columns = app.safe_columns_for_table(catalog, schema, table);
     queries::filtered_page_query(
         catalog,
         schema,
@@ -1002,9 +991,9 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                 action_state.metadata_loading = false;
                 action_state.pending_action = None;
 
-                // All Table View waits for the column list so its first
-                // page can skip columns Trino can't read (see
-                // `safe_select_columns`); it starts now that they're here.
+                // All Table View waits for the column list so schema-aware
+                // flattening and any Parquet-drift fallback have column metadata
+                // ready before the first page runs.
                 if action_state.selected == Action::AllTableView.index()
                     && action_state.results.is_none()
                 {
@@ -1215,6 +1204,59 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                     error!(error = %e, "Execute query failed");
                     let err = e.to_string();
                     app.complete_query_log_error(log_id, err.clone());
+                    if let Some(broken_col) =
+                        crate::trino::client::extract_parquet_mismatch_column(&err)
+                        && let Screen::Actions(ref a) = app.screen
+                        && a.catalog == catalog
+                        && a.schema == schema
+                        && a.table == table
+                        && let Some(canonical_col) = app
+                            .vertical_schema_cols
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(broken_col))
+                            .map(|c| c.name.clone())
+                    {
+                        let table_key = (catalog.clone(), schema.clone(), table.clone());
+                        let newly_marked = app
+                            .broken_parquet_columns
+                            .entry(table_key)
+                            .or_default()
+                            .insert(canonical_col.to_ascii_lowercase());
+                        if newly_marked {
+                            let safe = app.safe_columns_for_table(&catalog, &schema, &table);
+                            let rewritten = queries::star_to_columns(
+                                &query_buffer,
+                                &catalog,
+                                &schema,
+                                &table,
+                                &safe,
+                            )
+                            .or_else(|| {
+                                queries::omit_select_column(
+                                    &query_buffer,
+                                    &catalog,
+                                    &schema,
+                                    &table,
+                                    &canonical_col,
+                                )
+                            });
+                            if let Some(retry_query) = rewritten {
+                                app.set_notice(
+                                    crate::app::NoticeKind::Success,
+                                    format!("Skipped broken Parquet column \"{canonical_col}\""),
+                                );
+                                return Some(Command::ExecuteQuery {
+                                    query: retry_query,
+                                    is_paginated,
+                                    catalog,
+                                    schema,
+                                    table,
+                                    filters,
+                                    fresh: false,
+                                });
+                            }
+                        }
+                    }
                     query_error = Some(err.clone());
                     let res_state = ResultsState {
                         query_buffer,
@@ -1707,7 +1749,7 @@ mod tests {
         ];
         assert_eq!(
             next_page_query(&app, "c", "s", "t", 100, 100, &[]),
-            "SELECT \"a\" FROM \"c\".\"s\".\"t\" OFFSET 100 LIMIT 100"
+            "SELECT * FROM \"c\".\"s\".\"t\" OFFSET 100 LIMIT 100"
         );
     }
 
@@ -1760,7 +1802,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_query_skips_map_columns_for_a_plain_select_star() {
+    fn execute_query_keeps_map_columns_by_default_and_skips_broken_parquet_columns() {
         let mut app = App::new(sample_config(), false);
         app.clear_mouse_selection();
         app.screen = Screen::Actions(ActionState {
@@ -1772,8 +1814,9 @@ mod tests {
         });
         app.vertical_schema_cols = vec![
             vcol(1, "event_type", "varchar"),
-            vcol(2, "policy_id", "map(varchar, varchar)"),
-            vcol(3, "timestamp", "bigint"),
+            vcol(2, "identifier_values", "map(varchar, varchar)"),
+            vcol(3, "policy_id", "map(varchar, varchar)"),
+            vcol(4, "timestamp", "bigint"),
         ];
 
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1794,9 +1837,67 @@ mod tests {
         let Screen::Actions(state) = &app.screen else {
             panic!("expected actions screen");
         };
-        let expected = "SELECT \"event_type\", \"timestamp\" FROM \"datalake\".\"tenant\".\"events\" OFFSET 0 LIMIT 100";
-        assert_eq!(state.query_buffer, expected);
-        assert_eq!(state.results.as_ref().unwrap().query_buffer, expected);
+        let initial_expected =
+            "SELECT * FROM \"datalake\".\"tenant\".\"events\" OFFSET 0 LIMIT 100";
+        assert_eq!(state.query_buffer, initial_expected);
+        assert_eq!(
+            state.results.as_ref().unwrap().query_buffer,
+            initial_expected
+        );
+
+        // Simulate Trino rejecting `policy_id` for Parquet schema drift:
+        // lazyTrino retries automatically excluding only `policy_id` while
+        // keeping healthy map column `identifier_values`.
+        let err = crate::trino::error::TrinoClientError::QueryError {
+            message: "Unsupported Trino column type (varchar) for Parquet column ([policy_id, key_value, value] optional int64 value)".to_string(),
+        };
+        let retry_cmd = handle_async_result(
+            &mut app,
+            AsyncResult::ExecuteQuery {
+                log_id: 1,
+                query_buffer: initial_expected.to_string(),
+                query_cursor: initial_expected.len(),
+                catalog: "datalake".to_string(),
+                schema: "tenant".to_string(),
+                table: "events".to_string(),
+                is_paginated: true,
+                filters: Vec::new(),
+                result: Err(err),
+            },
+        );
+        let Some(Command::ExecuteQuery { query, .. }) = retry_cmd else {
+            panic!("expected automatic retry command");
+        };
+        let expected_retry = "SELECT \"event_type\", \"identifier_values\", \"timestamp\" FROM \"datalake\".\"tenant\".\"events\" OFFSET 0 LIMIT 100";
+        assert_eq!(query, expected_retry);
+        assert!(
+            app.broken_parquet_columns
+                .get(&(
+                    "datalake".to_string(),
+                    "tenant".to_string(),
+                    "events".to_string()
+                ))
+                .is_some_and(|cols| cols.contains("policy_id"))
+        );
+
+        // Subsequent `SELECT *` on the same table skips the already-known broken column.
+        dispatch_command(
+            &mut app,
+            Command::ExecuteQuery {
+                fresh: false,
+                query: Action::AllTableView.build_query("datalake", "tenant", "events"),
+                is_paginated: true,
+                catalog: "datalake".to_string(),
+                schema: "tenant".to_string(),
+                table: "events".to_string(),
+                filters: Vec::new(),
+            },
+            &tx,
+        );
+        let Screen::Actions(state) = &app.screen else {
+            panic!("expected actions screen");
+        };
+        assert_eq!(state.query_buffer, expected_retry);
     }
 
     #[test]

@@ -267,7 +267,10 @@ pub fn actions_keys(app: &mut App, key: KeyEvent) -> Option<Command> {
         .contains(crossterm::event::KeyModifiers::SHIFT);
     let is_alt = key.modifiers.contains(crossterm::event::KeyModifiers::ALT);
 
-    let safe_columns = crate::app::safe_select_columns(&app.vertical_schema_cols);
+    let safe_columns = match &app.screen {
+        Screen::Actions(s) => app.safe_columns_for_table(&s.catalog, &s.schema, &s.table),
+        _ => Vec::new(),
+    };
     if let Screen::Actions(ref mut s) = app.screen {
         match app.active_panel {
             ActivePanel::MenuPane => {

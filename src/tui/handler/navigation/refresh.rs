@@ -39,7 +39,12 @@ pub fn refresh_current_view(app: &mut App) -> Option<Command> {
             catalog: s.catalog.clone(),
             schema: s.schema.clone(),
         }),
-        Screen::Actions(s) => Some(refresh_action(s)),
+        Screen::Actions(s) => {
+            let key = (s.catalog.clone(), s.schema.clone(), s.table.clone());
+            let cmd = refresh_action(s);
+            app.broken_parquet_columns.remove(&key);
+            Some(cmd)
+        }
         Screen::Connect(_) | Screen::Help => None,
     }
 }
