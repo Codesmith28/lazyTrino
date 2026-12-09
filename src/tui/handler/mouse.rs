@@ -429,6 +429,12 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
                     return select_current_item(app);
                 }
 
+                let safe_columns = match &app.screen {
+                    Screen::Actions(a) => {
+                        app.safe_columns_for_table(&a.catalog, &a.schema, &a.table)
+                    }
+                    _ => Vec::new(),
+                };
                 if let Screen::Actions(ref mut a) = app.screen
                     && let Some(ref dd) = a.drilldown
                     && a.results.is_none()
@@ -445,7 +451,6 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
                     )
                     .is_some()
                 {
-                    let safe_columns = crate::app::safe_select_columns(&app.vertical_schema_cols);
                     return drilldown_drill_into_selected(a, &safe_columns);
                 }
             }

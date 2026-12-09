@@ -385,11 +385,147 @@ pub fn filtered_page_query(
     )
 }
 
+/// Splits a plain single-table `SELECT <select_list> FROM "<catalog>"."<schema>"."<table>"<tail>`
+/// query into `(select_list, target, tail)`. Returns `None` when the query
+/// targets another table, a `$partitions` view, a join, etc.
+fn parse_plain_table_select<'a>(
+    query: &'a str,
+    catalog: &str,
+    schema: &str,
+    table: &str,
+) -> Option<(&'a str, String, &'a str)> {
+    let t = query.trim();
+    let after_select = t
+        .get(..6)
+        .filter(|kw| kw.eq_ignore_ascii_case("SELECT"))
+        .map(|_| &t[6..])?;
+    if !after_select.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let select_and_rest = after_select.trim_start();
+    let from_pos = find_top_level_keyword(select_and_rest, "FROM")?;
+    let select_list = select_and_rest[..from_pos].trim();
+    if select_list.is_empty() {
+        return None;
+    }
+    let after_from = select_and_rest.get(from_pos + 4..)?;
+    if !after_from.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let target = format!("{}.{}.{}", q(catalog), q(schema), q(table));
+    let tail = after_from.trim_start().strip_prefix(target.as_str())?;
+    // The table reference must end here; anything glued to it (alias, join,
+    // `$partitions`, ...) means this isn't the plain full-table read.
+    if !(tail.is_empty() || tail.starts_with(char::is_whitespace) || tail.starts_with(';')) {
+        return None;
+    }
+    if tail.trim_start().starts_with(',')
+        || tail
+            .split_whitespace()
+            .any(|w| w.eq_ignore_ascii_case("JOIN"))
+    {
+        return None;
+    }
+    Some((select_list, target, tail))
+}
+
+fn find_top_level_keyword(sql: &str, keyword: &str) -> Option<usize> {
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut paren_depth: usize = 0;
+    let mut prev_is_boundary = true;
+
+    for (i, ch) in sql.char_indices() {
+        if ch == '\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+            prev_is_boundary = false;
+            continue;
+        }
+        if ch == '"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+            prev_is_boundary = false;
+            continue;
+        }
+        if in_single_quote || in_double_quote {
+            prev_is_boundary = false;
+            continue;
+        }
+        if ch == '(' {
+            paren_depth += 1;
+            prev_is_boundary = true;
+            continue;
+        }
+        if ch == ')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            prev_is_boundary = true;
+            continue;
+        }
+        if paren_depth == 0
+            && prev_is_boundary
+            && let Some(rest) = sql.get(i..)
+            && let Some(head) = rest.get(..keyword.len())
+            && head.eq_ignore_ascii_case(keyword)
+        {
+            let after = &rest[keyword.len()..];
+            if after.is_empty() || after.starts_with(char::is_whitespace) || after.starts_with('(')
+            {
+                return Some(i);
+            }
+        }
+        prev_is_boundary = ch.is_whitespace() || ch == ')';
+    }
+    None
+}
+
+fn split_top_level_csv(list: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut start = 0;
+
+    for (i, ch) in list.char_indices() {
+        if ch == '\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+        } else if ch == '"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+        } else if !in_single_quote && !in_double_quote {
+            match ch {
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                ',' if paren_depth == 0 && bracket_depth == 0 => {
+                    items.push(list[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    items.push(list[start..].trim());
+    items
+}
+
+fn unquote_identifier(expr: &str) -> Option<String> {
+    let trimmed = expr.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(inner.replace("\"\"", "\""))
+    } else if !trimmed.is_empty()
+        && !trimmed.contains(char::is_whitespace)
+        && !trimmed.contains(['(', ')', '[', ']', '.', '\'', '"'])
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 /// Rewrites a bare `SELECT * FROM <catalog>.<schema>.<table> ...` into an
 /// explicit column list (`columns`), keeping whatever follows the table
-/// reference (`LIMIT`, `OFFSET`, ...). Used to keep Sample / Table View from
-/// tripping over `map`/`row` columns whose Parquet encoding disagrees with
-/// the catalog (see [`filtered_page_query`]).
+/// reference (`LIMIT`, `OFFSET`, ...). Used to recover when a column's
+/// Parquet encoding disagrees with the catalog (see [`filtered_page_query`]).
 ///
 /// Returns `None` — leave the query alone — when `columns` is empty or the
 /// query isn't exactly that shape for this table (a different table, a
@@ -404,39 +540,8 @@ pub fn star_to_columns(
     if columns.is_empty() {
         return None;
     }
-    let t = query.trim();
-    let after_select = t
-        .get(..6)
-        .filter(|kw| kw.eq_ignore_ascii_case("SELECT"))
-        .map(|_| &t[6..])?;
-    if !after_select.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let after_star = after_select.trim_start().strip_prefix('*')?;
-    if !after_star.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let after_star = after_star.trim_start();
-    let after_from = after_star
-        .get(..4)
-        .filter(|kw| kw.eq_ignore_ascii_case("FROM"))
-        .map(|_| &after_star[4..])?;
-    if !after_from.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let target = format!("{}.{}.{}", q(catalog), q(schema), q(table));
-    let tail = after_from.trim_start().strip_prefix(target.as_str())?;
-    // The table reference must end here; anything glued to it (alias, join,
-    // `$partitions`, ...) means this isn't the plain full-table read.
-    if !(tail.is_empty() || tail.starts_with(char::is_whitespace) || tail.starts_with(';')) {
-        return None;
-    }
-    // `SELECT *` over a join also returns the other table's columns.
-    if tail.trim_start().starts_with(',')
-        || tail
-            .split_whitespace()
-            .any(|w| w.eq_ignore_ascii_case("JOIN"))
-    {
+    let (select_list, target, tail) = parse_plain_table_select(query, catalog, schema, table)?;
+    if select_list != "*" {
         return None;
     }
     let select_list = columns
@@ -445,6 +550,38 @@ pub fn star_to_columns(
         .collect::<Vec<_>>()
         .join(", ");
     Some(format!("SELECT {select_list} FROM {target}{tail}"))
+}
+
+/// Removes `column_to_omit` from an explicit `SELECT <cols> FROM <catalog>.<schema>.<table> ...`
+/// query when retrying after a Parquet schema-drift error on a subsequent column.
+/// Returns `None` if `column_to_omit` isn't present as a selected column or if
+/// removing it would leave no columns selected.
+pub fn omit_select_column(
+    query: &str,
+    catalog: &str,
+    schema: &str,
+    table: &str,
+    column_to_omit: &str,
+) -> Option<String> {
+    let (select_list, target, tail) = parse_plain_table_select(query, catalog, schema, table)?;
+    if select_list == "*" {
+        return None;
+    }
+    let target_col = column_to_omit.trim();
+    let items = split_top_level_csv(select_list);
+    let mut removed = false;
+    let mut kept = Vec::with_capacity(items.len());
+    for item in items {
+        if unquote_identifier(item).is_some_and(|id| id.eq_ignore_ascii_case(target_col)) {
+            removed = true;
+        } else if !item.is_empty() {
+            kept.push(item);
+        }
+    }
+    if !removed || kept.is_empty() {
+        return None;
+    }
+    Some(format!("SELECT {} FROM {target}{tail}", kept.join(", ")))
 }
 
 pub fn partitions(catalog: &str, schema: &str, table: &str) -> String {
@@ -1195,6 +1332,53 @@ mod tests {
         }
         assert_eq!(
             star_to_columns(&format!("SELECT * FROM {t}"), "cat", "sch", "t", &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn omit_select_column_removes_only_matching_column() {
+        let t = "\"cat\".\"sch\".\"t\"";
+        assert_eq!(
+            omit_select_column(
+                &format!("SELECT \"a\", \"policy_id\", \"b\" FROM {t} WHERE date = '2026-12-09' OFFSET 0 LIMIT 100"),
+                "cat",
+                "sch",
+                "t",
+                "policy_id",
+            )
+            .as_deref(),
+            Some("SELECT \"a\", \"b\" FROM \"cat\".\"sch\".\"t\" WHERE date = '2026-12-09' OFFSET 0 LIMIT 100")
+        );
+        assert_eq!(
+            omit_select_column(
+                &format!("SELECT a, Policy_ID, b FROM {t}"),
+                "cat",
+                "sch",
+                "t",
+                "policy_id",
+            )
+            .as_deref(),
+            Some("SELECT a, b FROM \"cat\".\"sch\".\"t\"")
+        );
+        assert_eq!(
+            omit_select_column(
+                &format!("SELECT \"policy_id\" FROM {t}"),
+                "cat",
+                "sch",
+                "t",
+                "policy_id"
+            ),
+            None
+        );
+        assert_eq!(
+            omit_select_column(
+                &format!("SELECT * FROM {t}"),
+                "cat",
+                "sch",
+                "t",
+                "policy_id"
+            ),
             None
         );
     }

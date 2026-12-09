@@ -47,29 +47,32 @@ pub struct VerticalColumn {
     pub description: String,
 }
 
-/// Returns the subset of column names safe to include in a `SELECT` list
-/// for row-level drill-down queries. Trino/Parquet can fail an entire
-/// query with an "Unsupported ... Parquet column" error when a `map` or
-/// `row` (struct) typed column's on-disk encoding doesn't match what the
-/// catalog metadata declares — a schema-drift issue seen in some Hudi
-/// tables. Excluding those columns lets the rest of the row still be
-/// readable instead of the whole query failing. Falls back to an empty
-/// list (meaning "use `SELECT *`") when there's no cached schema yet.
-pub fn safe_select_columns(columns: &[VerticalColumn]) -> Vec<String> {
-    if columns.is_empty() {
+/// Returns the subset of column names to include in a `SELECT` list when a
+/// table has known Parquet schema-drift columns (`excluded_columns`) that
+/// failed with `"Unsupported Trino column type (...) for Parquet column (...)"`.
+///
+/// By default (`excluded_columns` is empty), returns an empty list so callers
+/// use `SELECT *` and include every column (including healthy `map` and `row`
+/// columns). Also falls back to an empty list (`SELECT *`) when no columns
+/// are cached or when excluding `excluded_columns` would leave nothing or
+/// exclude nothing.
+pub fn safe_select_columns(
+    columns: &[VerticalColumn],
+    excluded_columns: &HashSet<String>,
+) -> Vec<String> {
+    if columns.is_empty() || excluded_columns.is_empty() {
         return Vec::new();
     }
     let safe: Vec<String> = columns
         .iter()
-        .filter(|c| {
-            let t = c.data_type.trim().to_ascii_lowercase();
-            !(t.starts_with("map(") || t.starts_with("row(") || t == "map" || t == "row")
-        })
+        .filter(|c| !excluded_columns.contains(&c.name.trim().to_ascii_lowercase()))
         .map(|c| c.name.clone())
         .collect();
-    // If everything got filtered out (unexpected), fall back to `SELECT *`
-    // rather than sending an empty/invalid column list.
-    if safe.is_empty() { Vec::new() } else { safe }
+    if safe.is_empty() || safe.len() == columns.len() {
+        Vec::new()
+    } else {
+        safe
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1565,6 +1568,9 @@ pub struct App {
     pub last_selected_table: HashMap<(String, String), usize>,
     pub last_selected_action: HashMap<(String, String, String), usize>,
     pub cached_action_states: HashMap<(String, String, String), ActionState>,
+    /// Columns per `(catalog, schema, table)` discovered to fail with Trino's
+    /// Parquet schema-drift error, normalized to lowercase for matching.
+    pub broken_parquet_columns: HashMap<(String, String, String), HashSet<String>>,
 }
 
 impl App {
@@ -1635,7 +1641,27 @@ impl App {
             last_selected_table: HashMap::new(),
             last_selected_action: HashMap::new(),
             cached_action_states: HashMap::new(),
+            broken_parquet_columns: HashMap::new(),
         }
+    }
+
+    /// Returns the explicit safe column list for `(catalog, schema, table)`
+    /// when Parquet schema-drift columns have been discovered on that table,
+    /// or an empty list (meaning `SELECT *`) otherwise.
+    pub fn safe_columns_for_table(&self, catalog: &str, schema: &str, table: &str) -> Vec<String> {
+        let matches_active_table = matches!(
+            &self.screen,
+            Screen::Actions(a)
+                if a.catalog == catalog && a.schema == schema && a.table == table
+        );
+        if !matches_active_table {
+            return Vec::new();
+        }
+        let key = (catalog.to_string(), schema.to_string(), table.to_string());
+        let Some(excluded) = self.broken_parquet_columns.get(&key) else {
+            return Vec::new();
+        };
+        safe_select_columns(&self.vertical_schema_cols, excluded)
     }
 
     pub fn add_query_log(&mut self, sql: String) -> usize {
@@ -1990,28 +2016,43 @@ mod tests {
     }
 
     #[test]
-    fn safe_select_columns_returns_empty_when_no_schema_cached() {
-        assert!(safe_select_columns(&[]).is_empty());
+    fn safe_select_columns_returns_empty_when_no_schema_or_exclusions() {
+        assert!(safe_select_columns(&[], &HashSet::new()).is_empty());
+        let cols = vec![
+            vcol("event_type", "varchar"),
+            vcol("identifier_values", "map(varchar, varchar)"),
+            vcol("nested", "row(a varchar, b bigint)"),
+        ];
+        assert!(
+            safe_select_columns(&cols, &HashSet::new()).is_empty(),
+            "healthy map/row columns must stay included via SELECT *"
+        );
     }
 
     #[test]
-    fn safe_select_columns_excludes_map_and_row_typed_columns() {
+    fn safe_select_columns_excludes_only_broken_columns() {
         let cols = vec![
             vcol("event_type", "varchar"),
+            vcol("identifier_values", "map(varchar, varchar)"),
             vcol("policy_id", "map(varchar, varchar)"),
-            vcol("nested", "row(a varchar, b bigint)"),
             vcol("timestamp", "bigint"),
         ];
+        let excluded = HashSet::from(["policy_id".to_string()]);
         assert_eq!(
-            safe_select_columns(&cols),
-            vec!["event_type".to_string(), "timestamp".to_string()]
+            safe_select_columns(&cols, &excluded),
+            vec![
+                "event_type".to_string(),
+                "identifier_values".to_string(),
+                "timestamp".to_string(),
+            ]
         );
     }
 
     #[test]
     fn safe_select_columns_falls_back_to_select_star_when_all_columns_unsafe() {
         let cols = vec![vcol("policy_id", "map(varchar, varchar)")];
-        assert!(safe_select_columns(&cols).is_empty());
+        let excluded = HashSet::from(["policy_id".to_string()]);
+        assert!(safe_select_columns(&cols, &excluded).is_empty());
     }
 
     #[test]

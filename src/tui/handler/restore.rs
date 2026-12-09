@@ -272,7 +272,7 @@ fn restore_table_view(
         .zip(partitioned_by)
         .map(|(step, col)| (col.clone(), step.value.clone()))
         .collect();
-    let safe_columns = crate::app::safe_select_columns(&app.vertical_schema_cols);
+    let safe_columns = app.safe_columns_for_table(catalog, schema, table);
 
     let Screen::Actions(a) = &mut app.screen else {
         return None;
