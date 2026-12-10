@@ -53,6 +53,7 @@ pub fn refresh_current_view(app: &mut App) -> Option<Command> {
 /// main viewer shows: the current partition level, or the rows of the query
 /// behind the grid.
 fn refresh_action(s: &mut ActionState) -> Command {
+    s.auto_split_scope = None;
     let action = ACTIONS.get(s.selected).map(|(_, _, a)| *a);
     let (catalog, schema, table) = (s.catalog.clone(), s.schema.clone(), s.table.clone());
     let mut commands = vec![Command::FetchTableMetadata {
