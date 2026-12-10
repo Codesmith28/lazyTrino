@@ -16,7 +16,7 @@ use tracing::{error, warn};
 
 use crate::app::*;
 use crate::config_file;
-use crate::trino::client::{TrinoClient, is_split_generation_error};
+use crate::trino::client::{TrinoClient, is_split_generation_error, refine_hudi_split_error};
 use crate::trino::queries;
 
 use super::{AsyncResult, Command};
@@ -29,6 +29,7 @@ struct SplitRecoveryContext {
     schema: String,
     table: String,
     partitioned_by: Vec<String>,
+    metadata_known: bool,
     types: queries::ColumnTypes,
     cached_scope: Option<String>,
     apply_cached_scope_upfront: bool,
@@ -141,7 +142,12 @@ async fn execute_with_split_recovery(
 
     let Some(part_col) = can_scope_col else {
         return RecoveredQueryResult {
-            result: Err(first_err),
+            result: Err(refine_hudi_split_error(
+                first_err,
+                &ctx.table,
+                &ctx.partitioned_by,
+                ctx.metadata_known,
+            )),
             executed_query: sql.to_string(),
             auto_split_scope: None,
         };
@@ -202,7 +208,12 @@ async fn execute_with_split_recovery(
     }
 
     RecoveredQueryResult {
-        result: Err(first_err),
+        result: Err(refine_hudi_split_error(
+            first_err,
+            &ctx.table,
+            &ctx.partitioned_by,
+            ctx.metadata_known,
+        )),
         executed_query: sql.to_string(),
         auto_split_scope: None,
     }
@@ -220,11 +231,13 @@ fn build_split_recovery_context(
     apply_cached_scope_upfront: bool,
     prefer_non_empty: bool,
 ) -> SplitRecoveryContext {
+    let (partitioned_by, metadata_known) = table_partitioned_by(app, catalog, schema, table);
     SplitRecoveryContext {
         catalog: catalog.to_string(),
         schema: schema.to_string(),
         table: table.to_string(),
-        partitioned_by: table_partitioned_by(app, catalog, schema, table),
+        partitioned_by,
+        metadata_known,
         types: table_column_types(app, catalog, schema, table),
         cached_scope: table_auto_split_scope(app, catalog, schema, table),
         apply_cached_scope_upfront,
@@ -901,14 +914,20 @@ fn table_column_types(app: &App, catalog: &str, schema: &str, table: &str) -> qu
     }
 }
 
-fn table_partitioned_by(app: &App, catalog: &str, schema: &str, table: &str) -> Vec<String> {
+fn table_partitioned_by(
+    app: &App,
+    catalog: &str,
+    schema: &str,
+    table: &str,
+) -> (Vec<String>, bool) {
     match &app.screen {
-        Screen::Actions(a) if a.catalog == catalog && a.schema == schema && a.table == table => a
-            .metadata
-            .as_ref()
-            .map(|m| m.partitioned_by.clone())
-            .unwrap_or_default(),
-        _ => Vec::new(),
+        Screen::Actions(a) if a.catalog == catalog && a.schema == schema && a.table == table => {
+            match a.metadata.as_ref() {
+                Some(m) => (m.partitioned_by.clone(), true),
+                None => (Vec::new(), false),
+            }
+        }
+        _ => (Vec::new(), false),
     }
 }
 
@@ -2835,6 +2854,7 @@ mod tests {
             schema: "tenant".to_string(),
             table: "events".to_string(),
             partitioned_by: vec!["date".to_string(), "service".to_string()],
+            metadata_known: true,
             types,
             cached_scope: None,
             apply_cached_scope_upfront: false,
@@ -2885,6 +2905,7 @@ mod tests {
             schema: "tenant".to_string(),
             table: "events".to_string(),
             partitioned_by: vec!["date".to_string()],
+            metadata_known: true,
             types,
             cached_scope: None,
             apply_cached_scope_upfront: false,
@@ -2971,6 +2992,7 @@ mod tests {
             schema: "tenant".to_string(),
             table: "events".to_string(),
             partitioned_by: vec!["date".to_string()],
+            metadata_known: true,
             types,
             cached_scope: None,
             apply_cached_scope_upfront: false,
