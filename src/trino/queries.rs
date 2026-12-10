@@ -593,6 +593,405 @@ pub fn partitions(catalog: &str, schema: &str, table: &str) -> String {
     )
 }
 
+pub fn hudi_timeline_bounds(catalog: &str, schema: &str, table: &str) -> String {
+    format!(
+        "SELECT min(timestamp), max(timestamp) FROM {}.{}.{}",
+        q(catalog),
+        q(schema),
+        q(&format!("{table}$timeline"))
+    )
+}
+
+/// Calendar `(year, month, day)` used for partition cutoff predicates.
+pub type CivilDate = (i32, u32, u32);
+
+/// Extracts `(year, month, day)` from the leading `YYYYMMDD` of a Hudi instant
+/// timestamp (e.g. `"20261116041034730"` -> `(2026, 11, 16)`).
+pub fn parse_hudi_timeline_date(ts: &str) -> Option<CivilDate> {
+    let s = ts.trim();
+    if s.len() < 8 || !s.as_bytes()[..8].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let y: i32 = s[0..4].parse().ok()?;
+    let m: u32 = s[4..6].parse().ok()?;
+    let d: u32 = s[6..8].parse().ok()?;
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = m as i64;
+    let d = d as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> CivilDate {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (mp + if mp < 10 { 3 } else { -9 }) as u32;
+    let y = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (y, m, d)
+}
+
+pub fn utc_today() -> CivilDate {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    civil_from_days(secs.div_euclid(86_400))
+}
+
+pub fn add_days(date: CivilDate, delta: i64) -> CivilDate {
+    civil_from_days(days_from_civil(date.0, date.1, date.2) + delta)
+}
+
+/// Ordered date cutoffs (`>=` predicates) to try when recovering from a Trino
+/// Hudi split-generation failure. Starts as wide as the active timeline
+/// allows and narrows toward the latest commit if older active partitions
+/// still fail.
+pub fn build_cutoff_candidates(bounds: Option<(CivilDate, CivilDate)>) -> Vec<CivilDate> {
+    let mut out = Vec::new();
+    let mut push_unique = |d: CivilDate| {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    };
+    match bounds {
+        Some((min_d, max_d)) => {
+            let min_days = days_from_civil(min_d.0, min_d.1, min_d.2);
+            let max_days = days_from_civil(max_d.0, max_d.1, max_d.2).max(min_days);
+            push_unique(min_d);
+            if max_days - min_days > 2 {
+                push_unique(civil_from_days(min_days + (max_days - min_days) / 2));
+            }
+            if max_days - 7 > min_days {
+                push_unique(civil_from_days(max_days - 7));
+            }
+            if max_days - 1 > min_days {
+                push_unique(civil_from_days(max_days - 1));
+            }
+            push_unique(civil_from_days(max_days));
+        }
+        None => {
+            let today = utc_today();
+            for delta in [-30, -7, -1, 0] {
+                push_unique(add_days(today, delta));
+            }
+        }
+    }
+    out
+}
+
+pub fn is_month_partition_column(col: &str) -> bool {
+    let lower = col.trim().to_ascii_lowercase();
+    lower == "month" || lower == "ym" || lower.ends_with("_month")
+}
+
+/// Returns the first plain partition column suitable for a date/month range
+/// cutoff (`col >= ...`), if the table has one.
+pub fn find_date_partition_column<'a>(
+    partitioned_by: &'a [String],
+    types: &ColumnTypes,
+) -> Option<&'a str> {
+    for col in partitioned_by {
+        let trimmed = col.trim();
+        if trimmed.is_empty() || trimmed.contains('(') {
+            continue;
+        }
+        let ty = types.get(trimmed);
+        let base = ty.map(|t| t.split('(').next().unwrap_or(t).trim());
+        if matches!(
+            base,
+            Some("date") | Some("timestamp") | Some("timestamp with time zone")
+        ) {
+            return Some(trimmed);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let name_is_date = matches!(
+            lower.as_str(),
+            "date" | "dt" | "day" | "ds" | "month" | "ym"
+        ) || lower.ends_with("_date")
+            || lower.ends_with("_day")
+            || lower.ends_with("_dt")
+            || lower.ends_with("_month");
+        if name_is_date
+            && base.is_none_or(|b| {
+                matches!(
+                    b,
+                    "varchar"
+                        | "char"
+                        | "string"
+                        | "date"
+                        | "timestamp"
+                        | "timestamp with time zone"
+                        | "integer"
+                        | "int"
+                        | "bigint"
+                )
+            })
+        {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+/// Formats `col >= <cutoff>` using the column's Trino type and granularity.
+pub fn format_partition_cutoff_predicate(
+    col: &str,
+    ty: Option<&str>,
+    (y, m, d): CivilDate,
+) -> String {
+    let col_trimmed = col.trim();
+    let col_ref = q(col_trimmed);
+    let ty_trimmed = ty.map(str::trim).filter(|t| !t.is_empty());
+    let base = ty_trimmed.map(|t| t.split('(').next().unwrap_or(t).trim());
+    let is_month = is_month_partition_column(col_trimmed);
+
+    match base {
+        Some("date") => format!("{col_ref} >= DATE '{y:04}-{m:02}-{d:02}'"),
+        Some("timestamp") | Some("timestamp with time zone") => {
+            let full_ty = ty_trimmed.unwrap_or("timestamp");
+            format!("{col_ref} >= CAST('{y:04}-{m:02}-{d:02} 00:00:00' AS {full_ty})")
+        }
+        Some("integer") | Some("int") | Some("bigint") => {
+            if is_month {
+                format!("{col_ref} >= {y:04}{m:02}")
+            } else {
+                format!("{col_ref} >= {y:04}{m:02}{d:02}")
+            }
+        }
+        _ => {
+            if is_month {
+                format!("{col_ref} >= '{y:04}-{m:02}'")
+            } else {
+                format!("{col_ref} >= '{y:04}-{m:02}-{d:02}'")
+            }
+        }
+    }
+}
+
+/// True when `sql` is a single-table `SELECT ... FROM <table>` query targeting
+/// `(catalog, schema, table)` (not a join, metadata `$timeline`/`$partitions`
+/// table, or a different table).
+pub fn sql_targets_plain_table(sql: &str, catalog: &str, schema: &str, table: &str) -> bool {
+    let clean = sql.trim().trim_end_matches(';').trim();
+    let (head, _, _) = split_sql_clauses(clean);
+    let trimmed_head = head.trim_start();
+    if trimmed_head.len() < 7
+        || !trimmed_head[..6].eq_ignore_ascii_case("SELECT")
+        || !trimmed_head.as_bytes()[6].is_ascii_whitespace()
+    {
+        return false;
+    }
+
+    let bytes = head.as_bytes();
+    let len = bytes.len();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut from_pos = None;
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+        if !in_single && !in_double && b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            if in_single && i + 1 < len && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            if in_double && i + 1 < len && bytes[i + 1] == b'"' {
+                i += 2;
+                continue;
+            }
+            in_double = !in_double;
+        } else if !in_single && !in_double {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0
+                && i > 0
+                && bytes[i - 1].is_ascii_whitespace()
+                && head
+                    .get(i..i + 4)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("FROM"))
+                && head
+                    .get(i + 4..)
+                    .is_some_and(|r| r.starts_with(char::is_whitespace))
+            {
+                from_pos = Some(i + 4);
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(after_from) = from_pos.map(|p| head[p..].trim_start()) else {
+        return false;
+    };
+    if after_from.is_empty() || after_from.starts_with('(') {
+        return false;
+    }
+
+    // Read the table reference (handles `"cat"."sch"."tbl"` with spaces/dashes).
+    let mut in_dq = false;
+    let mut end = after_from.len();
+    for (idx, ch) in after_from.char_indices() {
+        match ch {
+            '"' => in_dq = !in_dq,
+            ',' | ';' | '(' if !in_dq => {
+                end = idx;
+                break;
+            }
+            c if !in_dq && c.is_whitespace() => {
+                end = idx;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let table_ref = &after_from[..end];
+    let rest = after_from[end..].trim();
+    if rest.starts_with(',')
+        || rest
+            .split_whitespace()
+            .any(|w| w.eq_ignore_ascii_case("JOIN"))
+    {
+        return false;
+    }
+
+    let normalized = table_ref.replace(['"', '`'], "").to_ascii_lowercase();
+    let full = format!("{catalog}.{schema}.{table}").to_ascii_lowercase();
+    let sch_tbl = format!("{schema}.{table}").to_ascii_lowercase();
+    let tbl = table.to_ascii_lowercase();
+    normalized == full || normalized == sch_tbl || normalized == tbl
+}
+
+/// True when `where_clause` references `col` as an identifier outside string
+/// literals and line comments.
+pub fn where_mentions_column(where_clause: &str, col: &str) -> bool {
+    let target = col.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let bytes = where_clause.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            let mut ident = String::new();
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        ident.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                if let Some(ch) = where_clause[i..].chars().next() {
+                    ident.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if ident.eq_ignore_ascii_case(target) {
+                return true;
+            }
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if where_clause[start..i].eq_ignore_ascii_case(target) {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Adds `predicate` to `sql`'s top-level `WHERE` clause (combining with `AND`
+/// if a `WHERE` clause already exists), preserving `GROUP BY`/`ORDER BY`/
+/// `OFFSET`/`LIMIT` and any trailing semicolon.
+pub fn inject_where_predicate(sql: &str, predicate: &str) -> String {
+    let trimmed = sql.trim();
+    let has_semi = trimmed.ends_with(';');
+    let body = trimmed.trim_end_matches(';').trim_end();
+    let (head, existing_where, tail) = split_sql_clauses(body);
+    let where_clause = match existing_where {
+        Some(orig) if !orig.trim().is_empty() => {
+            format!("WHERE ({}) AND ({predicate})", orig.trim())
+        }
+        _ => format!("WHERE {predicate}"),
+    };
+    let mut parts = Vec::new();
+    if !head.is_empty() {
+        parts.push(head);
+    }
+    parts.push(&where_clause);
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    let joined = parts.join(" ");
+    if has_semi {
+        format!("{joined};")
+    } else {
+        joined
+    }
+}
+
 pub fn resolve_column_sql_ref(col: &str) -> String {
     let col = col.trim();
     if col.starts_with('"') || col.contains('(') || col.contains('[') {
@@ -2012,5 +2411,65 @@ mod tests {
             sql,
             "SELECT \"id\", json_extract_scalar(\"meta\", '$.user') AS \"meta.user\", \"tags\"['env'] AS \"tags.env\" FROM orders WHERE json_extract_scalar(\"meta\", '$.user') = 'alice' OFFSET 0 LIMIT 100"
         );
+    }
+
+    #[test]
+    fn hudi_split_recovery_helpers_parse_cutoffs_and_inject_where() {
+        assert_eq!(
+            parse_hudi_timeline_date("20261116041034730"),
+            Some((2026, 11, 16))
+        );
+        assert_eq!(parse_hudi_timeline_date("bad"), None);
+
+        let cands = build_cutoff_candidates(Some(((2026, 11, 16), (2026, 12, 10))));
+        assert_eq!(cands[0], (2026, 11, 16));
+        assert_eq!(*cands.last().unwrap(), (2026, 12, 10));
+
+        let mut types = ColumnTypes::default();
+        types.insert("date", "varchar");
+        types.insert("service", "varchar");
+        let part_cols = vec!["date".to_string(), "service".to_string()];
+        assert_eq!(find_date_partition_column(&part_cols, &types), Some("date"));
+
+        let pred = format_partition_cutoff_predicate("date", types.get("date"), (2026, 11, 16));
+        assert_eq!(pred, "\"date\" >= '2026-11-16'");
+
+        let raw = "SELECT \"_hoodie_commit_time\", \"date\" FROM \"datalake\".\"prod-1_analytics\".\"events\" OFFSET 0 LIMIT 100";
+        assert!(sql_targets_plain_table(
+            raw,
+            "datalake",
+            "prod-1_analytics",
+            "events"
+        ));
+        assert!(!sql_targets_plain_table(
+            "SELECT * FROM \"datalake\".\"prod-1_analytics\".\"events$timeline\"",
+            "datalake",
+            "prod-1_analytics",
+            "events"
+        ));
+
+        assert_eq!(
+            inject_where_predicate(raw, &pred),
+            "SELECT \"_hoodie_commit_time\", \"date\" FROM \"datalake\".\"prod-1_analytics\".\"events\" WHERE \"date\" >= '2026-11-16' OFFSET 0 LIMIT 100"
+        );
+        assert_eq!(
+            inject_where_predicate(
+                "SELECT DISTINCT date FROM \"datalake\".\"s\".\"events\" ORDER BY date DESC LIMIT 200",
+                &pred
+            ),
+            "SELECT DISTINCT date FROM \"datalake\".\"s\".\"events\" WHERE \"date\" >= '2026-11-16' ORDER BY date DESC LIMIT 200"
+        );
+        assert_eq!(
+            inject_where_predicate(
+                "SELECT * FROM \"datalake\".\"s\".\"events\" WHERE service = 'foo';",
+                &pred
+            ),
+            "SELECT * FROM \"datalake\".\"s\".\"events\" WHERE (service = 'foo') AND (\"date\" >= '2026-11-16');"
+        );
+
+        assert!(where_mentions_column("\"date\" = '2026-12-01'", "date"));
+        assert!(where_mentions_column("date >= '2026-11-16'", "date"));
+        assert!(!where_mentions_column("service = 'date'", "date"));
+        assert!(!where_mentions_column("update_date = '2026-12-01'", "date"));
     }
 }

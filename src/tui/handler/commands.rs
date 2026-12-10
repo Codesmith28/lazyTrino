@@ -16,12 +16,250 @@ use tracing::{error, warn};
 
 use crate::app::*;
 use crate::config_file;
-use crate::trino::client::TrinoClient;
+use crate::trino::client::{TrinoClient, is_split_generation_error};
 use crate::trino::queries;
 
 use super::{AsyncResult, Command};
 
 pub use crate::trino::queries::DRILLDOWN_LEVEL_LIMIT;
+
+#[derive(Clone)]
+struct SplitRecoveryContext {
+    catalog: String,
+    schema: String,
+    table: String,
+    partitioned_by: Vec<String>,
+    types: queries::ColumnTypes,
+    cached_scope: Option<String>,
+    apply_cached_scope_upfront: bool,
+    prefer_non_empty: bool,
+}
+
+struct RecoveredQueryResult {
+    result: Result<crate::trino::types::QueryResults, crate::trino::error::TrinoClientError>,
+    executed_query: String,
+    auto_split_scope: Option<String>,
+}
+
+async fn run_client_query(
+    client: &TrinoClient,
+    sql: &str,
+    use_cache: bool,
+) -> Result<crate::trino::types::QueryResults, crate::trino::error::TrinoClientError> {
+    if use_cache {
+        client.execute(sql).await
+    } else {
+        client.execute_fresh(sql).await
+    }
+}
+
+async fn fetch_hudi_timeline_bounds(
+    client: &TrinoClient,
+    catalog: &str,
+    schema: &str,
+    table: &str,
+) -> Option<(queries::CivilDate, queries::CivilDate)> {
+    let tl_sql = queries::hudi_timeline_bounds(catalog, schema, table);
+    let res = client.execute(&tl_sql).await.ok()?;
+    let row = res.data.first()?;
+    let min_date = row
+        .first()
+        .and_then(|s| queries::parse_hudi_timeline_date(s))?;
+    let max_date = row
+        .get(1)
+        .and_then(|s| queries::parse_hudi_timeline_date(s))
+        .unwrap_or(min_date);
+    Some((min_date, max_date))
+}
+
+fn can_auto_scope_query(sql: &str, ctx: &SplitRecoveryContext) -> Option<String> {
+    if !queries::sql_targets_plain_table(sql, &ctx.catalog, &ctx.schema, &ctx.table) {
+        return None;
+    }
+    let part_col = queries::find_date_partition_column(&ctx.partitioned_by, &ctx.types)?;
+    let (_, existing_where, _) = queries::split_sql_clauses(sql);
+    if existing_where.is_some_and(|w| queries::where_mentions_column(w, part_col)) {
+        return None;
+    }
+    Some(part_col.to_string())
+}
+
+/// Runs `sql`, and if Trino fails with `Failed to generate splits` on an
+/// unfiltered query over a date-partitioned table (e.g. a Hudi table whose
+/// older partitions reference an archived Parquet timeline), retries with a
+/// partition cutoff derived from `<table>$timeline` (or recent dates).
+async fn execute_with_split_recovery(
+    client: &TrinoClient,
+    sql: &str,
+    use_cache: bool,
+    ctx: &SplitRecoveryContext,
+) -> RecoveredQueryResult {
+    let can_scope_col = can_auto_scope_query(sql, ctx);
+
+    if ctx.apply_cached_scope_upfront
+        && can_scope_col.is_some()
+        && let Some(ref scope) = ctx.cached_scope
+    {
+        let scoped_sql = queries::inject_where_predicate(sql, scope);
+        match run_client_query(client, &scoped_sql, use_cache).await {
+            Ok(res) => {
+                return RecoveredQueryResult {
+                    result: Ok(res),
+                    executed_query: scoped_sql,
+                    auto_split_scope: Some(scope.clone()),
+                };
+            }
+            Err(err) if !is_split_generation_error(&err) => {
+                return RecoveredQueryResult {
+                    result: Err(err),
+                    executed_query: scoped_sql,
+                    auto_split_scope: Some(scope.clone()),
+                };
+            }
+            Err(_) => {}
+        }
+    }
+
+    let first_err = match run_client_query(client, sql, use_cache).await {
+        Ok(res) => {
+            return RecoveredQueryResult {
+                result: Ok(res),
+                executed_query: sql.to_string(),
+                auto_split_scope: None,
+            };
+        }
+        Err(err) => err,
+    };
+
+    if !is_split_generation_error(&first_err) {
+        return RecoveredQueryResult {
+            result: Err(first_err),
+            executed_query: sql.to_string(),
+            auto_split_scope: None,
+        };
+    }
+
+    let Some(part_col) = can_scope_col else {
+        return RecoveredQueryResult {
+            result: Err(first_err),
+            executed_query: sql.to_string(),
+            auto_split_scope: None,
+        };
+    };
+
+    let bounds = fetch_hudi_timeline_bounds(client, &ctx.catalog, &ctx.schema, &ctx.table).await;
+    let candidates = queries::build_cutoff_candidates(bounds);
+    let col_ty = ctx.types.get(&part_col);
+    let mut seen_preds = Vec::new();
+
+    for date in candidates {
+        let pred = queries::format_partition_cutoff_predicate(&part_col, col_ty, date);
+        if seen_preds.contains(&pred) {
+            continue;
+        }
+        seen_preds.push(pred.clone());
+
+        let scoped_sql = queries::inject_where_predicate(sql, &pred);
+        match run_client_query(client, &scoped_sql, use_cache).await {
+            Ok(res) => {
+                if !ctx.prefer_non_empty || !res.data.is_empty() {
+                    return RecoveredQueryResult {
+                        result: Ok(res),
+                        executed_query: scoped_sql,
+                        auto_split_scope: Some(pred),
+                    };
+                }
+                let wider_date = queries::add_days(date, -30);
+                let wider_pred =
+                    queries::format_partition_cutoff_predicate(&part_col, col_ty, wider_date);
+                if !seen_preds.contains(&wider_pred) {
+                    let wider_sql = queries::inject_where_predicate(sql, &wider_pred);
+                    if let Ok(wider_res) = run_client_query(client, &wider_sql, use_cache).await
+                        && !wider_res.data.is_empty()
+                    {
+                        return RecoveredQueryResult {
+                            result: Ok(wider_res),
+                            executed_query: wider_sql,
+                            auto_split_scope: Some(wider_pred),
+                        };
+                    }
+                }
+                return RecoveredQueryResult {
+                    result: Ok(res),
+                    executed_query: scoped_sql,
+                    auto_split_scope: Some(pred),
+                };
+            }
+            Err(retry_err) if is_split_generation_error(&retry_err) => continue,
+            Err(retry_err) => {
+                return RecoveredQueryResult {
+                    result: Err(retry_err),
+                    executed_query: scoped_sql,
+                    auto_split_scope: Some(pred),
+                };
+            }
+        }
+    }
+
+    RecoveredQueryResult {
+        result: Err(first_err),
+        executed_query: sql.to_string(),
+        auto_split_scope: None,
+    }
+}
+
+fn auto_split_scope_notice(pred: &str) -> String {
+    format!("Scoped to {pred} (older partitions failed split generation)")
+}
+
+fn build_split_recovery_context(
+    app: &App,
+    catalog: &str,
+    schema: &str,
+    table: &str,
+    apply_cached_scope_upfront: bool,
+    prefer_non_empty: bool,
+) -> SplitRecoveryContext {
+    SplitRecoveryContext {
+        catalog: catalog.to_string(),
+        schema: schema.to_string(),
+        table: table.to_string(),
+        partitioned_by: table_partitioned_by(app, catalog, schema, table),
+        types: table_column_types(app, catalog, schema, table),
+        cached_scope: table_auto_split_scope(app, catalog, schema, table),
+        apply_cached_scope_upfront,
+        prefer_non_empty,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_partition_count_task(
+    app: &mut App,
+    tx: &tokio::sync::mpsc::UnboundedSender<AsyncResult>,
+    client: TrinoClient,
+    catalog: String,
+    schema: String,
+    table: String,
+    filters: Vec<(String, String)>,
+    recovery_ctx: SplitRecoveryContext,
+) {
+    let count_query =
+        queries::filtered_count(&catalog, &schema, &table, &filters, &recovery_ctx.types);
+    let count_log_id = app.add_query_log(count_query.clone());
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let recovered =
+            execute_with_split_recovery(&client, &count_query, false, &recovery_ctx).await;
+        let _ = tx.send(AsyncResult::FetchPartitionCount {
+            log_id: count_log_id,
+            catalog,
+            schema,
+            table,
+            filters,
+            result: recovered.result,
+        });
+    });
+}
 
 /// Adds the query to the Executed Queries log, flagged when the client will
 /// answer it from its cache instead of sending it to Trino.
@@ -349,58 +587,42 @@ pub fn dispatch_command(
             }
 
             if let Some(client) = app.trino_client.clone() {
+                let page_ctx =
+                    build_split_recovery_context(app, &catalog, &schema, &table, false, true);
+                let count_ctx = SplitRecoveryContext {
+                    apply_cached_scope_upfront: true,
+                    prefer_non_empty: false,
+                    ..page_ctx.clone()
+                };
+
                 let tx_page = tx.clone();
                 let client_page = client.clone();
-                let query_buf = query_buffer;
                 let cat = catalog.clone();
                 let sch = schema.clone();
                 let tbl = table.clone();
                 let filts = filters.clone();
                 tokio::spawn(async move {
-                    let res = if fresh {
-                        client_page.execute_fresh(&query).await
-                    } else {
-                        client_page.execute(&query).await
-                    };
+                    let recovered =
+                        execute_with_split_recovery(&client_page, &query, !fresh, &page_ctx).await;
+                    let query_cursor = recovered.executed_query.len();
                     let _ = tx_page.send(AsyncResult::ExecuteQuery {
                         log_id,
-                        query_buffer: query_buf,
+                        query_buffer: recovered.executed_query,
                         query_cursor,
                         catalog: cat,
                         schema: sch,
                         table: tbl,
                         is_paginated,
                         filters: filts,
-                        result: res,
+                        auto_split_scope: recovered.auto_split_scope,
+                        result: recovered.result,
                     });
                 });
 
                 if is_paginated && cached_total.is_none() {
-                    let count_query = queries::filtered_count(
-                        &catalog,
-                        &schema,
-                        &table,
-                        &filters,
-                        &table_column_types(app, &catalog, &schema, &table),
+                    spawn_partition_count_task(
+                        app, tx, client, catalog, schema, table, filters, count_ctx,
                     );
-                    let count_log_id = app.add_query_log(count_query.clone());
-                    let tx_cnt = tx.clone();
-                    let client_cnt = client;
-                    let cat_cnt = catalog;
-                    let sch_cnt = schema;
-                    let tbl_cnt = table;
-                    let filts_cnt = filters;
-                    tokio::spawn(async move {
-                        let res = client_cnt.execute_fresh(&count_query).await;
-                        let _ = tx_cnt.send(AsyncResult::FetchPartitionCount {
-                            log_id: count_log_id,
-                            catalog: cat_cnt,
-                            schema: sch_cnt,
-                            table: tbl_cnt,
-                            filters: filts_cnt,
-                            result: res,
-                        });
-                    });
                 }
             }
         }
@@ -504,6 +726,13 @@ pub fn dispatch_command(
             }
 
             if let Some(client) = app.trino_client.clone() {
+                let level_ctx =
+                    build_split_recovery_context(app, &catalog, &schema, &table, true, true);
+                let count_ctx = SplitRecoveryContext {
+                    prefer_non_empty: false,
+                    ..level_ctx.clone()
+                };
+
                 // Task 1: Fetch distinct partition values for next level
                 let tx1 = tx.clone();
                 let client1 = client.clone();
@@ -513,7 +742,10 @@ pub fn dispatch_command(
                 let filts1 = filters.clone();
                 let col1 = column.clone();
                 tokio::spawn(async move {
-                    let res = client1.execute_fresh(&query).await;
+                    let recovered =
+                        execute_with_split_recovery(&client1, &query, false, &level_ctx).await;
+                    let executed_query =
+                        (recovered.executed_query != query).then_some(recovered.executed_query);
                     let _ = tx1.send(AsyncResult::FetchPartitionLevel {
                         log_id,
                         catalog: cat1,
@@ -521,32 +753,17 @@ pub fn dispatch_command(
                         table: tbl1,
                         filters: filts1,
                         column: col1,
-                        result: res,
+                        executed_query,
+                        auto_split_scope: recovered.auto_split_scope,
+                        result: recovered.result,
                     });
                 });
 
                 // Task 2: Fetch count for current level in parallel
                 if need_count {
-                    let count_query =
-                        queries::filtered_count(&catalog, &schema, &table, &filters, &types);
-                    let count_log_id = app.add_query_log(count_query.clone());
-                    let tx2 = tx.clone();
-                    let client2 = client;
-                    let cat2 = catalog;
-                    let sch2 = schema;
-                    let tbl2 = table;
-                    let filts2 = filters;
-                    tokio::spawn(async move {
-                        let res = client2.execute_fresh(&count_query).await;
-                        let _ = tx2.send(AsyncResult::FetchPartitionCount {
-                            log_id: count_log_id,
-                            catalog: cat2,
-                            schema: sch2,
-                            table: tbl2,
-                            filters: filts2,
-                            result: res,
-                        });
-                    });
+                    spawn_partition_count_task(
+                        app, tx, client, catalog, schema, table, filters, count_ctx,
+                    );
                 }
             }
         }
@@ -556,27 +773,12 @@ pub fn dispatch_command(
             table,
             filters,
         } => {
-            let count_query = queries::filtered_count(
-                &catalog,
-                &schema,
-                &table,
-                &filters,
-                &table_column_types(app, &catalog, &schema, &table),
-            );
-            let count_log_id = app.add_query_log(count_query.clone());
             if let Some(client) = app.trino_client.clone() {
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    let res = client.execute_fresh(&count_query).await;
-                    let _ = tx.send(AsyncResult::FetchPartitionCount {
-                        log_id: count_log_id,
-                        catalog,
-                        schema,
-                        table,
-                        filters,
-                        result: res,
-                    });
-                });
+                let count_ctx =
+                    build_split_recovery_context(app, &catalog, &schema, &table, true, false);
+                spawn_partition_count_task(
+                    app, tx, client, catalog, schema, table, filters, count_ctx,
+                );
             }
         }
         Command::FetchColumnValues {
@@ -586,6 +788,7 @@ pub fn dispatch_command(
             filters,
             column,
         } => {
+            let ctx = build_split_recovery_context(app, &catalog, &schema, &table, true, true);
             let query = queries::distinct_column_values(
                 &catalog,
                 &schema,
@@ -594,20 +797,20 @@ pub fn dispatch_command(
                 &column,
                 // One more than shown, to tell "exactly the limit" from "more".
                 queries::COLUMN_VALUES_LIMIT + 1,
-                &table_column_types(app, &catalog, &schema, &table),
+                &ctx.types,
             );
             let log_id = app.add_query_log(query.clone());
             if let Some(client) = app.trino_client.clone() {
                 let tx = tx.clone();
                 tokio::spawn(async move {
-                    let res = client.execute_fresh(&query).await;
+                    let recovered = execute_with_split_recovery(&client, &query, false, &ctx).await;
                     let _ = tx.send(AsyncResult::FetchColumnValues {
                         log_id,
                         catalog,
                         schema,
                         table,
                         column,
-                        result: res,
+                        result: recovered.result,
                     });
                 });
             }
@@ -620,6 +823,7 @@ pub fn dispatch_command(
             column,
             term,
         } => {
+            let ctx = build_split_recovery_context(app, &catalog, &schema, &table, true, false);
             let query = queries::search_column_values(
                 &catalog,
                 &schema,
@@ -629,13 +833,13 @@ pub fn dispatch_command(
                 &term,
                 // One more than shown, to tell "exactly the limit" from "more".
                 queries::COLUMN_VALUES_LIMIT + 1,
-                &table_column_types(app, &catalog, &schema, &table),
+                &ctx.types,
             );
             let log_id = app.add_query_log(query.clone());
             if let Some(client) = app.trino_client.clone() {
                 let tx = tx.clone();
                 tokio::spawn(async move {
-                    let res = client.execute_fresh(&query).await;
+                    let recovered = execute_with_split_recovery(&client, &query, false, &ctx).await;
                     let _ = tx.send(AsyncResult::SearchColumnValues {
                         log_id,
                         catalog,
@@ -643,7 +847,7 @@ pub fn dispatch_command(
                         table,
                         column,
                         term,
-                        result: res,
+                        result: recovered.result,
                     });
                 });
             }
@@ -694,6 +898,26 @@ fn table_column_types(app: &App, catalog: &str, schema: &str, table: &str) -> qu
             a.column_types.clone()
         }
         _ => queries::ColumnTypes::default(),
+    }
+}
+
+fn table_partitioned_by(app: &App, catalog: &str, schema: &str, table: &str) -> Vec<String> {
+    match &app.screen {
+        Screen::Actions(a) if a.catalog == catalog && a.schema == schema && a.table == table => a
+            .metadata
+            .as_ref()
+            .map(|m| m.partitioned_by.clone())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn table_auto_split_scope(app: &App, catalog: &str, schema: &str, table: &str) -> Option<String> {
+    match &app.screen {
+        Screen::Actions(a) if a.catalog == catalog && a.schema == schema && a.table == table => {
+            a.auto_split_scope.clone()
+        }
+        _ => None,
     }
 }
 
@@ -1021,6 +1245,7 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
             table,
             is_paginated,
             filters,
+            auto_split_scope,
             result,
         } => {
             app.loading = false;
@@ -1029,9 +1254,13 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
             let mut query_error: Option<String> = None;
             match result {
                 Ok(results) => {
+                    if auto_split_scope.is_some() {
+                        app.update_query_log_sql(log_id, query_buffer.clone());
+                    }
                     app.complete_query_log_success(log_id, results.duration_ms, results.data.len());
                     let cols: Vec<String> =
                         results.columns.iter().map(|c| c.name.clone()).collect();
+                    let mut scoped_notice = None;
                     if let Screen::Actions(ref mut a) = app.screen
                         && a.catalog == catalog
                         && a.schema == schema
@@ -1040,6 +1269,16 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                         for c in &results.columns {
                             a.column_types.insert_if_absent(&c.name, &c.type_name);
                         }
+                        if let Some(ref pred) = auto_split_scope {
+                            let changed = a.auto_split_scope.as_ref() != Some(pred);
+                            a.auto_split_scope = Some(pred.clone());
+                            if changed && app.restore.is_none() {
+                                scoped_notice = Some(auto_split_scope_notice(pred));
+                            }
+                        }
+                    }
+                    if let Some(msg) = scoped_notice {
+                        app.set_notice(NoticeKind::Success, msg);
                     }
                     let rows = results.data;
                     let has_more = if is_paginated {
@@ -1203,7 +1442,18 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                 Err(e) => {
                     error!(error = %e, "Execute query failed");
                     let err = e.to_string();
+                    if auto_split_scope.is_some() {
+                        app.update_query_log_sql(log_id, query_buffer.clone());
+                    }
                     app.complete_query_log_error(log_id, err.clone());
+                    if let Some(ref pred) = auto_split_scope
+                        && let Screen::Actions(ref mut a) = app.screen
+                        && a.catalog == catalog
+                        && a.schema == schema
+                        && a.table == table
+                    {
+                        a.auto_split_scope = Some(pred.clone());
+                    }
                     if let Some(broken_col) =
                         crate::trino::client::extract_parquet_mismatch_column(&err)
                         && let Screen::Actions(ref a) = app.screen
@@ -1403,9 +1653,14 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
             table,
             filters,
             column,
+            executed_query,
+            auto_split_scope,
             result,
         } => match result {
             Ok(results) => {
+                if let Some(ref exec_q) = executed_query {
+                    app.update_query_log_sql(log_id, exec_q.clone());
+                }
                 app.complete_query_log_success(log_id, results.duration_ms, results.data.len());
                 let truncated = results.data.len() >= DRILLDOWN_LEVEL_LIMIT;
                 // The type Trino reports for the listed expression is the
@@ -1441,6 +1696,18 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                     // restored view starts deep in the hierarchy with no
                     // ancestor levels loaded, so pad instead of pushing.
                     action_state.column_types.insert(&column, &level_type);
+                    if let Some(exec_q) = executed_query {
+                        action_state.query_cursor = exec_q.len();
+                        action_state.query_buffer = exec_q;
+                    }
+                    let mut scoped_notice = None;
+                    if let Some(pred) = auto_split_scope {
+                        let changed = action_state.auto_split_scope.as_ref() != Some(&pred);
+                        action_state.auto_split_scope = Some(pred.clone());
+                        if changed && app.restore.is_none() {
+                            scoped_notice = Some(auto_split_scope_notice(&pred));
+                        }
+                    }
                     let drilldown = action_state.drilldown.as_mut().unwrap();
                     let depth = drilldown.depth();
                     if drilldown.levels_cache.len() <= depth {
@@ -1459,9 +1726,13 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                     drilldown.truncated = truncated;
                     drilldown.error = None;
 
-                    return super::navigation::actions::maybe_fetch_selected_partition_count(
+                    let next_cmd = super::navigation::actions::maybe_fetch_selected_partition_count(
                         action_state,
                     );
+                    if let Some(msg) = scoped_notice {
+                        app.set_notice(NoticeKind::Success, msg);
+                    }
+                    return next_cmd;
                 }
             }
             Err(e) => {
@@ -1862,6 +2133,7 @@ mod tests {
                 table: "events".to_string(),
                 is_paginated: true,
                 filters: Vec::new(),
+                auto_split_scope: None,
                 result: Err(err),
             },
         );
@@ -2395,6 +2667,7 @@ mod tests {
                 table: "users".to_string(),
                 is_paginated: true,
                 filters: Vec::new(),
+                auto_split_scope: None,
                 result: Ok(crate::trino::types::QueryResults {
                     columns: vec![
                         crate::trino::types::Column {
@@ -2472,6 +2745,8 @@ mod tests {
                 table: "logs".to_string(),
                 filters: Vec::new(),
                 column: "dt".to_string(),
+                executed_query: None,
+                auto_split_scope: None,
                 result: Ok(crate::trino::types::QueryResults {
                     columns: vec![crate::trino::types::Column {
                         name: "dt".to_string(),
@@ -2498,5 +2773,217 @@ mod tests {
                 && table == "logs"
                 && filters == vec![("dt".to_string(), "2026-10-14".to_string())]
         ));
+    }
+
+    #[tokio::test]
+    async fn split_recovery_scopes_unfiltered_query_using_hudi_timeline() {
+        use mockito::{Matcher, Server};
+        use serde_json::json;
+
+        let mut server = Server::new_async().await;
+        let raw_sql = "SELECT \"id\" FROM \"datalake\".\"tenant\".\"events\" OFFSET 0 LIMIT 100";
+        let tl_sql = "SELECT min(timestamp), max(timestamp) FROM \"datalake\".\"tenant\".\"events$timeline\"";
+        let scoped_sql = "SELECT \"id\" FROM \"datalake\".\"tenant\".\"events\" WHERE \"date\" >= '2026-11-16' OFFSET 0 LIMIT 100";
+
+        let fail_mock = server
+            .mock("POST", "/v1/statement")
+            .match_body(Matcher::Exact(raw_sql.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({ "error": { "message": "Failed to generate splits for tenant.events" } })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let tl_mock = server
+            .mock("POST", "/v1/statement")
+            .match_body(Matcher::Exact(tl_sql.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "columns": [{ "name": "_col0" }, { "name": "_col1" }],
+                    "data": [["20261116041034730", "20261210080352260"]]
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let ok_mock = server
+            .mock("POST", "/v1/statement")
+            .match_body(Matcher::Exact(scoped_sql.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "columns": [{ "name": "id", "type": "varchar" }],
+                    "data": [["row-1"]]
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = TrinoClient::new(&server.url(), "test_user").unwrap();
+        let mut types = queries::ColumnTypes::default();
+        types.insert("date", "varchar");
+        let ctx = SplitRecoveryContext {
+            catalog: "datalake".to_string(),
+            schema: "tenant".to_string(),
+            table: "events".to_string(),
+            partitioned_by: vec!["date".to_string(), "service".to_string()],
+            types,
+            cached_scope: None,
+            apply_cached_scope_upfront: false,
+            prefer_non_empty: true,
+        };
+
+        let recovered = execute_with_split_recovery(&client, raw_sql, true, &ctx).await;
+        fail_mock.assert_async().await;
+        tl_mock.assert_async().await;
+        ok_mock.assert_async().await;
+
+        let res = recovered
+            .result
+            .expect("expected split recovery to succeed");
+        assert_eq!(res.data, vec![vec!["row-1".to_string()]]);
+        assert_eq!(recovered.executed_query, scoped_sql);
+        assert_eq!(
+            recovered.auto_split_scope.as_deref(),
+            Some("\"date\" >= '2026-11-16'")
+        );
+    }
+
+    #[tokio::test]
+    async fn split_recovery_does_not_override_explicit_date_filter() {
+        use mockito::{Matcher, Server};
+        use serde_json::json;
+
+        let mut server = Server::new_async().await;
+        let user_sql = "SELECT \"id\" FROM \"datalake\".\"tenant\".\"events\" WHERE \"date\" = '2026-01-01' LIMIT 10";
+
+        let fail_mock = server
+            .mock("POST", "/v1/statement")
+            .match_body(Matcher::Exact(user_sql.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({ "error": { "message": "Failed to generate splits for tenant.events" } })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = TrinoClient::new(&server.url(), "test_user").unwrap();
+        let mut types = queries::ColumnTypes::default();
+        types.insert("date", "varchar");
+        let ctx = SplitRecoveryContext {
+            catalog: "datalake".to_string(),
+            schema: "tenant".to_string(),
+            table: "events".to_string(),
+            partitioned_by: vec!["date".to_string()],
+            types,
+            cached_scope: None,
+            apply_cached_scope_upfront: false,
+            prefer_non_empty: true,
+        };
+
+        let recovered = execute_with_split_recovery(&client, user_sql, true, &ctx).await;
+        fail_mock.assert_async().await;
+        assert!(recovered.result.is_err());
+        assert_eq!(recovered.executed_query, user_sql);
+        assert_eq!(recovered.auto_split_scope, None);
+    }
+
+    #[tokio::test]
+    async fn split_recovery_narrows_cutoff_when_oldest_active_date_still_fails() {
+        use mockito::{Matcher, Server};
+        use serde_json::json;
+
+        let mut server = Server::new_async().await;
+        let raw_sql = "SELECT \"id\" FROM \"datalake\".\"tenant\".\"events\" LIMIT 10";
+        let tl_sql = "SELECT min(timestamp), max(timestamp) FROM \"datalake\".\"tenant\".\"events$timeline\"";
+        let min_sql = "SELECT \"id\" FROM \"datalake\".\"tenant\".\"events\" WHERE \"date\" >= '2026-11-16' LIMIT 10";
+        let mid_sql = "SELECT \"id\" FROM \"datalake\".\"tenant\".\"events\" WHERE \"date\" >= '2026-11-28' LIMIT 10";
+
+        let _fail = server
+            .mock("POST", "/v1/statement")
+            .match_body(Matcher::Exact(raw_sql.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({ "error": { "message": "Failed to generate splits for tenant.events" } })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let _tl = server
+            .mock("POST", "/v1/statement")
+            .match_body(Matcher::Exact(tl_sql.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "columns": [{ "name": "_col0" }, { "name": "_col1" }],
+                    "data": [["20261116041034730", "20261210080352260"]]
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let _min_fail = server
+            .mock("POST", "/v1/statement")
+            .match_body(Matcher::Exact(min_sql.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({ "error": { "message": "Failed to generate splits for tenant.events" } })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let mid_ok = server
+            .mock("POST", "/v1/statement")
+            .match_body(Matcher::Exact(mid_sql.to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "columns": [{ "name": "id", "type": "varchar" }],
+                    "data": [["row-mid"]]
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let client = TrinoClient::new(&server.url(), "test_user").unwrap();
+        let mut types = queries::ColumnTypes::default();
+        types.insert("date", "varchar");
+        let ctx = SplitRecoveryContext {
+            catalog: "datalake".to_string(),
+            schema: "tenant".to_string(),
+            table: "events".to_string(),
+            partitioned_by: vec!["date".to_string()],
+            types,
+            cached_scope: None,
+            apply_cached_scope_upfront: false,
+            prefer_non_empty: true,
+        };
+
+        let recovered = execute_with_split_recovery(&client, raw_sql, true, &ctx).await;
+        mid_ok.assert_async().await;
+        assert!(recovered.result.is_ok());
+        assert_eq!(recovered.executed_query, mid_sql);
+        assert_eq!(
+            recovered.auto_split_scope.as_deref(),
+            Some("\"date\" >= '2026-11-28'")
+        );
     }
 }
