@@ -236,6 +236,7 @@ pub enum AsyncResult {
         table: String,
         is_paginated: bool,
         filters: Vec<(String, String)>,
+        auto_split_scope: Option<String>,
         result: Result<crate::trino::types::QueryResults, TrinoClientError>,
     },
     FetchNextPage {
@@ -254,6 +255,8 @@ pub enum AsyncResult {
         table: String,
         filters: Vec<(String, String)>,
         column: String,
+        executed_query: Option<String>,
+        auto_split_scope: Option<String>,
         result: Result<crate::trino::types::QueryResults, TrinoClientError>,
     },
     FetchPartitionCount {

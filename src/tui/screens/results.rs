@@ -281,7 +281,8 @@ pub fn compute_column_width(
     }
     let raw_width = (header_len.max(max_data) as u16).max(8);
     let max_allowed = (available_width / 2).max(header_len).max(15) as u16;
-    raw_width.min(max_allowed) as usize
+    let viewport_cap = available_width.max(1) as u16;
+    raw_width.min(max_allowed).min(viewport_cap) as usize
 }
 
 pub fn compute_max_scroll_h(state: &ResultsState, available_width: usize) -> usize {
@@ -305,6 +306,30 @@ pub fn compute_max_scroll_h(state: &ResultsState, available_width: usize) -> usi
     max_scroll_h
 }
 
+fn fit_visible_columns_from(
+    state: &ResultsState,
+    all_vis: &[(usize, &String)],
+    available_width: usize,
+    start_idx: usize,
+) -> (Vec<(usize, String)>, Vec<usize>) {
+    let mut cumulative_width = 0usize;
+    let mut visible_cols: Vec<(usize, String)> = Vec::new();
+    let mut col_width_sizes: Vec<usize> = Vec::new();
+
+    for (orig_col_idx, c) in all_vis.iter().skip(start_idx) {
+        let needed_width = compute_column_width(state, *orig_col_idx, c, available_width);
+        if visible_cols.is_empty() || cumulative_width + needed_width + 2 <= available_width {
+            cumulative_width += needed_width + 2;
+            visible_cols.push((*orig_col_idx, (*c).clone()));
+            col_width_sizes.push(needed_width);
+        } else {
+            break;
+        }
+    }
+
+    (visible_cols, col_width_sizes)
+}
+
 pub fn visible_col_range_indices(
     state: &ResultsState,
     available_width: usize,
@@ -315,17 +340,8 @@ pub fn visible_col_range_indices(
         return (0, 0);
     }
     let first_vis = scroll_h.min(all_vis.len().saturating_sub(1));
-    let mut cumulative_width = 0;
-    let mut last_vis = first_vis;
-    for (v_idx, (orig_col_idx, c)) in all_vis.iter().enumerate().skip(first_vis) {
-        let needed = compute_column_width(state, *orig_col_idx, c, available_width) + 2;
-        if v_idx == first_vis || cumulative_width + needed <= available_width {
-            cumulative_width += needed;
-            last_vis = v_idx;
-        } else {
-            break;
-        }
-    }
+    let (visible_cols, _) = fit_visible_columns_from(state, &all_vis, available_width, first_vis);
+    let last_vis = first_vis + visible_cols.len().saturating_sub(1);
     (first_vis, last_vis)
 }
 
@@ -419,23 +435,14 @@ pub fn visible_columns_layout(
     if sel_vis_idx > last_sel_vis_idx {
         let target_vis_idx = (sel_vis_idx + h_margin).min(col_count.saturating_sub(1));
         while effective_scroll_h < sel_vis_idx {
-            let mut width = 0;
-            let mut fits = false;
-            for (v_idx, (orig_col_idx, c)) in
-                all_visible_cols.iter().enumerate().skip(effective_scroll_h)
-            {
-                let needed = compute_column_width(state, *orig_col_idx, c, available_width) + 2;
-                if width + needed <= available_width || width == 0 {
-                    width += needed;
-                    if v_idx == target_vis_idx {
-                        fits = true;
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            if fits {
+            let (fitted, _) = fit_visible_columns_from(
+                state,
+                &all_visible_cols,
+                available_width,
+                effective_scroll_h,
+            );
+            let last_fitted = effective_scroll_h + fitted.len().saturating_sub(1);
+            if last_fitted >= target_vis_idx {
                 break;
             }
             effective_scroll_h += 1;
@@ -449,22 +456,31 @@ pub fn visible_columns_layout(
         effective_scroll_h = max_scroll_h;
     }
 
-    let mut cumulative_width = 0;
-    let mut visible_cols: Vec<(usize, String)> = Vec::new();
-    let mut col_width_sizes: Vec<usize> = Vec::new();
-
-    for (_v_idx, (orig_col_idx, c)) in all_visible_cols.iter().enumerate().skip(effective_scroll_h)
-    {
-        let needed_width = compute_column_width(state, *orig_col_idx, c, available_width);
-
-        if visible_cols.is_empty() || cumulative_width + needed_width + 2 <= available_width {
-            cumulative_width += needed_width + 2;
-            visible_cols.push((*orig_col_idx, (*c).clone()));
-            col_width_sizes.push(needed_width);
-        } else {
+    // Always keep the selected column inside the rendered viewport, even when
+    // scrolling across very wide columns that cannot fit alongside neighbors.
+    if sel_vis_idx < effective_scroll_h {
+        effective_scroll_h = sel_vis_idx;
+    }
+    while effective_scroll_h < sel_vis_idx {
+        let (fitted, _) = fit_visible_columns_from(
+            state,
+            &all_visible_cols,
+            available_width,
+            effective_scroll_h,
+        );
+        let last_fitted = effective_scroll_h + fitted.len().saturating_sub(1);
+        if sel_vis_idx <= last_fitted {
             break;
         }
+        effective_scroll_h += 1;
     }
+
+    let (visible_cols, mut col_width_sizes) = fit_visible_columns_from(
+        state,
+        &all_visible_cols,
+        available_width,
+        effective_scroll_h,
+    );
 
     if col_width_sizes.is_empty() {
         col_width_sizes.push(15);
@@ -2006,6 +2022,72 @@ mod tests {
         assert_eq!(state.scroll_h.get(), 0);
         let (_first, last) = visible_col_range_indices(&state, avail_width, 0);
         assert!(state.selected_col <= last);
+    }
+
+    #[test]
+    fn very_wide_column_renders_alone_and_selected_col_always_stays_visible_when_stepping() {
+        let avail_width = 80;
+        let long_header =
+            "very_wide_flattened_nested_column_name_exceeding_viewport_width_1234567890_abcdefghij";
+        let cols = vec![
+            "id".to_string(),
+            "status".to_string(),
+            long_header.to_string(),
+            "wide_json".to_string(),
+            "tail".to_string(),
+        ];
+        let rows = vec![vec![
+            "1".to_string(),
+            "ok".to_string(),
+            "x".repeat(120),
+            "y".repeat(120),
+            "done".to_string(),
+        ]];
+
+        let mut state = ResultsState {
+            columns: cols,
+            rows,
+            scroll_v: std::cell::Cell::new(0),
+            scroll_h: std::cell::Cell::new(0),
+            selected_col: 0,
+            last_selected_col: std::cell::Cell::new(0),
+            selected_row: 0,
+            ..Default::default()
+        };
+
+        // Step right one column at a time across every column, then back left
+        // one column at a time. At every step, selected_col must be rendered.
+        for col in 0..state.columns.len() {
+            state.selected_col = col;
+            let (vis, widths, eff_h) = visible_columns_layout(&state, avail_width);
+            state.scroll_h.set(eff_h);
+            state.last_selected_col.set(col);
+
+            assert!(
+                vis.iter().any(|(idx, _)| *idx == col),
+                "right-step col {col} missing from viewport: {vis:?}"
+            );
+            if col == 2 {
+                assert_eq!(vis.len(), 1, "very wide column should render alone");
+                assert_eq!(widths[0], avail_width);
+            }
+        }
+
+        for col in (0..state.columns.len()).rev() {
+            state.selected_col = col;
+            let (vis, widths, eff_h) = visible_columns_layout(&state, avail_width);
+            state.scroll_h.set(eff_h);
+            state.last_selected_col.set(col);
+
+            assert!(
+                vis.iter().any(|(idx, _)| *idx == col),
+                "left-step col {col} missing from viewport: {vis:?}"
+            );
+            if col == 2 {
+                assert_eq!(vis.len(), 1, "very wide column should render alone");
+                assert_eq!(widths[0], avail_width);
+            }
+        }
     }
 
     #[test]

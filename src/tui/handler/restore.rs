@@ -653,6 +653,7 @@ mod tests {
                 table: TBL.into(),
                 is_paginated: true,
                 filters,
+                auto_split_scope: None,
                 result,
             },
         )
@@ -673,6 +674,8 @@ mod tests {
                 table: TBL.into(),
                 filters,
                 column: column.into(),
+                executed_query: None,
+                auto_split_scope: None,
                 result: rows(&[column], values),
             },
         )
@@ -1092,6 +1095,8 @@ mod tests {
                 table: TBL.into(),
                 filters: pairs(&path),
                 column: "account_id".into(),
+                executed_query: None,
+                auto_split_scope: None,
                 result: Ok(QueryResults {
                     columns: vec![Column {
                         name: "account_id".into(),

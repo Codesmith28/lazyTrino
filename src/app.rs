@@ -294,6 +294,9 @@ pub struct ActionState {
     /// as literals of the right type (see `queries::sql_literal`).
     pub column_types: crate::trino::queries::ColumnTypes,
     pub pending_action: Option<usize>,
+    /// Predicate automatically added to recover from Trino split-generation
+    /// failures on older partitions (e.g. `"date" >= '2026-11-16'`).
+    pub auto_split_scope: Option<String>,
 }
 
 /// Editing mode of the SQL query panel (vim-style). The panel opens in
@@ -1697,6 +1700,12 @@ impl App {
             entry.status = QueryStatus::Success;
             entry.duration_ms = Some(duration_ms);
             entry.row_count = Some(row_count);
+        }
+    }
+
+    pub fn update_query_log_sql(&mut self, id: usize, sql: String) {
+        if let Some(entry) = self.query_logs.iter_mut().find(|e| e.id == id) {
+            entry.sql = sql;
         }
     }
 

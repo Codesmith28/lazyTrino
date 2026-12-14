@@ -116,9 +116,8 @@ impl TrinoClient {
     fn ensure_success(response: &TrinoResponse) -> Result<(), TrinoClientError> {
         if let Some(err) = &response.error {
             let message = err.message.clone().unwrap_or_else(|| "unknown".to_string());
-            return Err(TrinoClientError::QueryError {
-                message: with_parquet_mismatch_hint(message),
-            });
+            let message = with_hudi_split_hint(with_parquet_mismatch_hint(message));
+            return Err(TrinoClientError::QueryError { message });
         }
 
         Ok(())
@@ -315,6 +314,82 @@ fn with_parquet_mismatch_hint(message: String) -> String {
         "{message}\nHint: column \"{column}\" is stored in the data files with a different type than \
          the table schema declares. Select the other columns explicitly (omit \"{column}\") instead of SELECT *."
     )
+}
+
+/// True when `err` is Trino's split-planning failure (`Failed to generate splits ...`).
+pub fn is_split_generation_error(err: &TrinoClientError) -> bool {
+    matches!(
+        err,
+        TrinoClientError::QueryError { message }
+            if message.contains("Failed to generate splits")
+    )
+}
+
+/// Trino reports `Failed to generate splits for <table>` when split planning
+/// fails on at least one partition — commonly in Hudi tables where older
+/// uncompacted log files reference an archived Parquet timeline unsupported by
+/// older Trino Hudi readers. Give an actionable fallback hint when auto-recovery
+/// could not bypass it.
+fn with_hudi_split_hint(message: String) -> String {
+    const MARKER: &str = "Failed to generate splits";
+    if !message.contains(MARKER) || message.contains("\nHint:") {
+        return message;
+    }
+    let already_ro = message.trim_end().ends_with("_ro") || message.trim_end().ends_with("_rt");
+    let ro_note = if already_ro {
+        ""
+    } else {
+        " or query a `_ro` read-optimized table if available"
+    };
+    format!(
+        "{message}\nHint: Trino failed to generate splits for one or more partitions \
+         (often caused in Hudi tables by uncompacted log files referencing an archived timeline). \
+         Add a WHERE filter on a recent partition value (e.g. WHERE \"date\" >= 'YYYY-MM-DD'){ro_note}."
+    )
+}
+
+/// Refines a split-generation error's hint using live table metadata once
+/// `SHOW CREATE TABLE` has resolved `partitioned_by`.
+pub fn refine_hudi_split_error(
+    err: TrinoClientError,
+    table: &str,
+    partitioned_by: &[String],
+    metadata_known: bool,
+) -> TrinoClientError {
+    if !metadata_known || !is_split_generation_error(&err) {
+        return err;
+    }
+    let TrinoClientError::QueryError { message } = err else {
+        return err;
+    };
+    let base = message
+        .split_once("\nHint:")
+        .map(|(head, _)| head)
+        .unwrap_or(message.as_str());
+
+    let hint = if partitioned_by.is_empty() {
+        "Hint: This table is unpartitioned and Trino failed to generate splits \
+         (often caused in Hudi tables by uncompacted .log files referencing an archived Parquet \
+         timeline unsupported by this Trino version). Because there are no partitions to prune with \
+         WHERE, the Hudi table must be compacted or queried from a newer Trino version."
+            .to_string()
+    } else {
+        let cols = partitioned_by.join(", ");
+        let ro_note = if table.ends_with("_ro") {
+            ""
+        } else {
+            ", or query a `_ro` read-optimized table if available"
+        };
+        format!(
+            "Hint: Trino failed to generate splits for one or more partitions \
+             (often caused in Hudi tables by uncompacted .log files referencing an archived timeline). \
+             Add a WHERE filter on a recent partition value (partitioned by: {cols}){ro_note}."
+        )
+    };
+
+    TrinoClientError::QueryError {
+        message: format!("{base}\n{hint}"),
+    }
 }
 
 #[cfg(test)]
@@ -633,6 +708,42 @@ mod tests {
         assert!(out.contains("omit \"policy_id\""), "{out}");
         let other = "line 1:8: Column 'x' cannot be resolved";
         assert_eq!(with_parquet_mismatch_hint(other.to_string()), other);
+    }
+
+    #[test]
+    fn hudi_split_error_adds_hint_and_is_detected() {
+        let msg = "Failed to generate splits for analytics_db.events";
+        let out = with_hudi_split_hint(msg.to_string());
+        assert!(out.starts_with(msg));
+        assert!(out.contains("WHERE"), "{out}");
+        let err = TrinoClientError::QueryError { message: out };
+        assert!(is_split_generation_error(&err));
+
+        let unpart = refine_hudi_split_error(err, "content_ro", &[], true);
+        let unpart_msg = unpart.to_string();
+        assert!(unpart_msg.contains("unpartitioned"), "{unpart_msg}");
+        assert!(!unpart_msg.contains("WHERE \"date\""), "{unpart_msg}");
+        assert!(!unpart_msg.contains("_ro`"), "{unpart_msg}");
+
+        let part = refine_hudi_split_error(
+            TrinoClientError::QueryError {
+                message: msg.to_string(),
+            },
+            "remediation_snapshot",
+            &["remediation_id".to_string()],
+            true,
+        );
+        let part_msg = part.to_string();
+        assert!(
+            part_msg.contains("partitioned by: remediation_id"),
+            "{part_msg}"
+        );
+
+        let other = "line 1:8: Column 'x' cannot be resolved";
+        assert_eq!(with_hudi_split_hint(other.to_string()), other);
+        assert!(!is_split_generation_error(&TrinoClientError::QueryError {
+            message: other.to_string(),
+        }));
     }
 
     #[tokio::test]
