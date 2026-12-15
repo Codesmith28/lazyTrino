@@ -309,44 +309,9 @@ pub enum VimMode {
     Visual,
 }
 
-/// Vim state of the query panel: pending count/operator/prefix, undo
-/// history and the unnamed register.
-#[derive(Clone, Debug, Default)]
-pub struct QueryVim {
-    pub mode: VimMode,
-    pub count: Option<usize>,
-    pub op_count: Option<usize>,
-    pub op: Option<char>,
-    pub pending: Option<char>,
-    pub last_find: Option<(char, char)>,
-    pub undo: Vec<(String, usize)>,
-    pub redo: Vec<(String, usize)>,
-    pub register: String,
-    /// True once the current insert session has pushed its undo snapshot.
-    pub insert_dirty: bool,
-}
-
-impl QueryVim {
-    pub fn clear_pending(&mut self) {
-        self.count = None;
-        self.op_count = None;
-        self.op = None;
-        self.pending = None;
-    }
-
-    /// Back to a fresh `Insert` session (panel opened or closed).
-    pub fn reset(&mut self) {
-        self.mode = VimMode::Insert;
-        self.clear_pending();
-        self.insert_dirty = false;
-        self.undo.clear();
-        self.redo.clear();
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct ResultsState {
-    pub vim: QueryVim,
+    pub query_editor: crate::tui::handler::query_editor::QueryEditor,
     pub query_buffer: String,
     pub query_cursor: usize,
     pub columns: Vec<String>,
@@ -376,7 +341,6 @@ pub struct ResultsState {
     pub is_fetching_next_page: bool,
     pub has_more_rows: bool,
     pub invalid_query_error: Option<String>,
-    pub selection_anchor: Option<usize>,
     /// Partition predicates (`col`, `value`) baked into this view's query,
     /// e.g. when viewing leaf-level records reached via partition
     /// drill-down. Empty for ordinary (non-drill-down) queries. Threaded
@@ -553,50 +517,12 @@ impl ResultsState {
             .unwrap_or(0)
     }
 
-    pub fn selection_range(&self) -> Option<(usize, usize)> {
-        if self.vim.mode == VimMode::Visual
-            && let Some(anchor) = self.selection_anchor
-        {
-            // Vim's visual selection is inclusive of the character under the cursor.
-            let start = anchor.min(self.query_cursor).min(self.query_buffer.len());
-            let last = anchor.max(self.query_cursor).min(self.query_buffer.len());
-            let mut end = (last + 1).min(self.query_buffer.len());
-            while end < self.query_buffer.len() && !self.query_buffer.is_char_boundary(end) {
-                end += 1;
-            }
-            return (start < end).then_some((start, end));
-        }
-        if let Some(anchor) = self.selection_anchor
-            && anchor != self.query_cursor
-        {
-            let start = anchor.min(self.query_cursor);
-            let end = anchor.max(self.query_cursor);
-            return Some((start, end));
-        }
-        None
-    }
-
-    pub fn delete_selection(&mut self) -> bool {
-        if let Some((start, end)) = self.selection_range() {
-            let start = start.min(self.query_buffer.len());
-            let end = end.min(self.query_buffer.len());
-            if start < end {
-                self.query_buffer.drain(start..end);
-                self.query_cursor = start;
-                self.selection_anchor = None;
-                return true;
-            }
-        }
-        false
+    pub fn has_query_selection(&self) -> bool {
+        self.query_editor.has_selection()
     }
 
     pub fn clear_selection(&mut self) {
-        self.selection_anchor = None;
-    }
-
-    pub fn select_all(&mut self) {
-        self.selection_anchor = Some(0);
-        self.query_cursor = self.query_buffer.len();
+        self.query_editor.clear_selection();
     }
 
     /// Scrolls inside the selected row when it is taller than the viewport.
@@ -1788,7 +1714,11 @@ impl App {
     /// Vim mode of the query panel (`Insert` when there is no query state yet).
     pub fn query_vim_mode(&self) -> VimMode {
         match &self.screen {
-            Screen::Actions(s) => s.results.as_ref().map(|r| r.vim.mode).unwrap_or_default(),
+            Screen::Actions(s) => s
+                .results
+                .as_ref()
+                .map(|r| r.query_editor.mode())
+                .unwrap_or_default(),
             _ => VimMode::Insert,
         }
     }

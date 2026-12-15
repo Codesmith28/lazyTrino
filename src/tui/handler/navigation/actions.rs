@@ -51,7 +51,6 @@ pub fn populate_table_ddl_results(s: &mut ActionState) {
         is_fetching_next_page: false,
         has_more_rows: false,
         invalid_query_error: None,
-        selection_anchor: None,
         filters: Vec::new(),
         total_count: None,
         total_count_loading: false,
@@ -714,7 +713,7 @@ pub fn actions_keys(app: &mut App, key: KeyEvent) -> Option<Command> {
                             let has_query_sel = s
                                 .results
                                 .as_ref()
-                                .map(|r| r.selection_anchor.is_some())
+                                .map(|r| r.has_query_selection())
                                 .unwrap_or(false);
                             let has_mouse = app.mouse_selection_anchor.is_some()
                                 || app.mouse_selection_current.is_some()

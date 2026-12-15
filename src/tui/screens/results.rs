@@ -1368,7 +1368,6 @@ mod tests {
             is_fetching_next_page: false,
             has_more_rows: false,
             invalid_query_error: None,
-            selection_anchor: None,
             filters: vec![("date".to_string(), "2026-08-06".to_string())],
             total_count: Some(45120),
             total_count_loading: false,

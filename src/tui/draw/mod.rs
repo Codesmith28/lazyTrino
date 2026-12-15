@@ -110,26 +110,21 @@ pub(in crate::tui) fn ui(frame: &mut Frame, app: &App) {
             _ => 0,
         };
 
-        let query_height = if query_active {
-            let total_chars = 7 + match effective_screen {
-                Screen::Actions(a) => {
-                    let is_partitions_or_schema = matches!(
-                        crate::app::ACTIONS.get(a.selected).map(|(_, _, act)| act),
-                        Some(crate::app::Action::Partitions | crate::app::Action::Schema)
-                    );
-                    if !is_partitions_or_schema && let Some(ref r) = a.results {
-                        r.query_buffer.len()
-                    } else {
-                        a.query_buffer.len()
-                    }
+        let query_buf = match effective_screen {
+            Screen::Actions(a) => {
+                let is_partitions_or_schema = matches!(
+                    crate::app::ACTIONS.get(a.selected).map(|(_, _, act)| act),
+                    Some(crate::app::Action::Partitions | crate::app::Action::Schema)
+                );
+                if !is_partitions_or_schema && let Some(ref r) = a.results {
+                    r.query_buffer.as_str()
+                } else {
+                    a.query_buffer.as_str()
                 }
-                _ => 0,
-            };
-            let lines = total_chars.div_ceil(inner_w);
-            (lines as u16 + 2).clamp(3, 7)
-        } else {
-            3
+            }
+            _ => "",
         };
+        let query_height = query_bar_height(query_buf, inner_w, query_active);
 
         let preview_chunks = Layout::vertical([
             Constraint::Length(query_height),

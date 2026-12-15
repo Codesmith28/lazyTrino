@@ -25,8 +25,7 @@ use super::{
         list::select_current_item, mod_list_selected, trigger_action,
     },
     query::{
-        active_query_buffer, active_query_state_mut, copy_to_clipboard, query_bar_layout,
-        query_text_index_from_mouse,
+        active_query_state_mut, copy_to_clipboard, query_bar_layout, sync_action_query_from_results,
     },
 };
 
@@ -105,7 +104,7 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            if let Some((query_x, query_y, query_width, query_height, inner_w)) =
+            if let Some((query_x, query_y, query_width, query_height, _inner_w)) =
                 query_bar_layout(app, term_width, term_height)
             {
                 let inside_query_bar = mouse.column >= query_x
@@ -114,17 +113,7 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
                     && mouse.row < query_y.saturating_add(query_height);
 
                 if inside_query_bar {
-                    let buf = active_query_buffer(app).unwrap_or_default();
-                    let idx = query_text_index_from_mouse(
-                        mouse.column,
-                        mouse.row,
-                        query_x,
-                        query_y,
-                        inner_w,
-                        &buf,
-                    );
-                    let is_actions_screen = matches!(&app.screen, Screen::Actions(_));
-                    if is_actions_screen {
+                    if matches!(&app.screen, Screen::Actions(_)) {
                         super::query::begin_query_input(app);
                     }
                     app.set_active_panel(ActivePanel::MainViewer);
@@ -132,11 +121,19 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
                     app.is_selecting_text = false;
                     app.mouse_selection_anchor = None;
                     app.mouse_selection_current = None;
+                    let editor_area =
+                        query_editor_area(query_x, query_y, query_width, query_height);
                     if let Some(state) = active_query_state_mut(app) {
-                        state.selection_anchor = Some(idx);
-                        state.query_cursor = idx;
+                        state
+                            .query_editor
+                            .sync_from_buffer(&state.query_buffer, state.query_cursor);
+                        state.query_editor.handle_mouse(mouse, editor_area);
+                        let (text, cursor) = state.query_editor.text_and_cursor();
+                        state.query_buffer = text;
+                        state.query_cursor = cursor;
                         state.invalid_query_error = None;
                     }
+                    sync_action_query_from_results(app);
                     return None;
                 }
             }
@@ -270,7 +267,7 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
                         && a.results.is_none()
                         && let Some(idx) = drilldown_hit_test(
                             app.actions_panel_pct,
-                            a.query_buffer.len(),
+                            &a.query_buffer,
                             matches!(app.mode, Mode::QueryInput),
                             dd,
                             false,
@@ -313,24 +310,18 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
                 return None;
             }
             if app.is_dragging_query_select {
-                if let Some((query_x, query_y, _, _, inner_w)) =
+                if let Some((query_x, query_y, query_width, query_height, _inner_w)) =
                     query_bar_layout(app, term_width, term_height)
                 {
-                    let buf = active_query_buffer(app).unwrap_or_default();
-                    let idx = query_text_index_from_mouse(
-                        mouse.column,
-                        mouse.row,
-                        query_x,
-                        query_y,
-                        inner_w,
-                        &buf,
-                    );
+                    let editor_area =
+                        query_editor_area(query_x, query_y, query_width, query_height);
                     if let Some(state) = active_query_state_mut(app) {
-                        state.query_cursor = idx;
-                        if state.selection_anchor == Some(idx) {
-                            state.clear_selection();
-                        }
+                        state.query_editor.handle_mouse(mouse, editor_area);
+                        let (text, cursor) = state.query_editor.text_and_cursor();
+                        state.query_buffer = text;
+                        state.query_cursor = cursor;
                     }
+                    sync_action_query_from_results(app);
                 }
                 return None;
             }
@@ -394,10 +385,18 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
             app.is_dragging_h_scrollbar = false;
             if app.is_dragging_query_select {
                 app.is_dragging_query_select = false;
-                if let Some(state) = active_query_state_mut(app)
-                    && state.selection_anchor == Some(state.query_cursor)
+                if let Some((query_x, query_y, query_width, query_height, _)) =
+                    query_bar_layout(app, term_width, term_height)
                 {
-                    state.clear_selection();
+                    let editor_area =
+                        query_editor_area(query_x, query_y, query_width, query_height);
+                    if let Some(state) = active_query_state_mut(app) {
+                        state.query_editor.handle_mouse(mouse, editor_area);
+                        let (text, cursor) = state.query_editor.text_and_cursor();
+                        state.query_buffer = text;
+                        state.query_cursor = cursor;
+                    }
+                    sync_action_query_from_results(app);
                 }
                 return None;
             }
@@ -440,7 +439,7 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
                     && a.results.is_none()
                     && drilldown_hit_test(
                         app.actions_panel_pct,
-                        a.query_buffer.len(),
+                        &a.query_buffer,
                         matches!(app.mode, Mode::QueryInput),
                         dd,
                         false,
@@ -661,6 +660,16 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
     None
 }
 
+fn query_editor_area(query_x: u16, query_y: u16, query_width: u16, query_height: u16) -> Rect {
+    let prompt_w = crate::tui::draw::QUERY_PROMPT_WIDTH as u16;
+    Rect {
+        x: query_x.saturating_add(1).saturating_add(prompt_w),
+        y: query_y.saturating_add(1),
+        width: query_width.saturating_sub(2 + prompt_w),
+        height: query_height.saturating_sub(2),
+    }
+}
+
 pub(crate) fn phase1_list_inner_rect(app: &App, term_width: u16, term_height: u16) -> Option<Rect> {
     let is_phase1 = matches!(
         app.screen,
@@ -744,7 +753,7 @@ pub(crate) fn phase1_hit_test(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drilldown_list_inner_rect(
     actions_panel_pct: u16,
-    query_buffer_len: usize,
+    query_buffer: &str,
     query_active: bool,
     dd: &DrillDownState,
     has_results: bool,
@@ -761,13 +770,7 @@ pub(crate) fn drilldown_list_inner_rect(
     let preview_width = term_width.saturating_sub(menu_width);
     let inner_w = preview_width.saturating_sub(2).max(1) as usize;
 
-    let query_height = if query_active {
-        let total_chars = 7 + query_buffer_len;
-        let lines = total_chars.div_ceil(inner_w);
-        (lines as u16 + 2).clamp(3, 7)
-    } else {
-        3
-    };
+    let query_height = crate::tui::draw::query_bar_height(query_buffer, inner_w, query_active);
 
     let preview_pane_y = query_height + 3;
     if bottom_y <= preview_pane_y + 2 {
@@ -803,7 +806,7 @@ pub(crate) fn drilldown_list_inner_rect(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drilldown_hit_test(
     actions_panel_pct: u16,
-    query_buffer_len: usize,
+    query_buffer: &str,
     query_active: bool,
     dd: &DrillDownState,
     has_results: bool,
@@ -814,7 +817,7 @@ pub(crate) fn drilldown_hit_test(
 ) -> Option<usize> {
     let inner = drilldown_list_inner_rect(
         actions_panel_pct,
-        query_buffer_len,
+        query_buffer,
         query_active,
         dd,
         has_results,
@@ -862,17 +865,13 @@ pub fn results_table_inner_rect(app: &App, term_width: u16, term_height: u16) ->
     let preview_width = term_width.saturating_sub(border_x);
     let inner_w = preview_width.saturating_sub(2).max(1) as usize;
 
-    let query_height = if matches!(app.mode, Mode::QueryInput) {
-        let total_chars = 7 + a
-            .results
-            .as_ref()
-            .map(|r| r.query_buffer.len())
-            .unwrap_or_else(|| a.query_buffer.len());
-        let lines = total_chars.div_ceil(inner_w);
-        (lines as u16 + 2).clamp(3, 7)
-    } else {
-        3
-    };
+    let query_buf = a
+        .results
+        .as_ref()
+        .map(|r| r.query_buffer.as_str())
+        .unwrap_or(a.query_buffer.as_str());
+    let query_height =
+        crate::tui::draw::query_bar_height(query_buf, inner_w, matches!(app.mode, Mode::QueryInput));
 
     let top_offset = query_height + 3;
     if top_offset >= bottom_y {
@@ -1008,17 +1007,12 @@ fn extract_structured_text(app: &App, anchor: (u16, u16), current: (u16, u16)) -
         let inner_w = preview_w.saturating_sub(2).max(1) as usize;
 
         let query_active = matches!(app.mode, Mode::QueryInput);
-        let query_height = if query_active {
-            let total_chars = 7 + state
-                .results
-                .as_ref()
-                .map(|r| r.query_buffer.len())
-                .unwrap_or_else(|| state.query_buffer.len());
-            let lines = total_chars.div_ceil(inner_w);
-            (lines as u16 + 2).clamp(3, 7)
-        } else {
-            3
-        };
+        let query_buf = state
+            .results
+            .as_ref()
+            .map(|r| r.query_buffer.as_str())
+            .unwrap_or(state.query_buffer.as_str());
+        let query_height = crate::tui::draw::query_bar_height(query_buf, inner_w, query_active);
 
         // Left Menu Pane (Actions list)
         if max_col < border_x || (app.active_panel == ActivePanel::MenuPane && min_col < border_x) {
@@ -1561,7 +1555,6 @@ mod tests {
             is_fetching_next_page: false,
             has_more_rows: false,
             invalid_query_error: None,
-            selection_anchor: None,
             filters: Vec::new(),
             total_count: None,
             total_count_loading: false,
@@ -1665,7 +1658,6 @@ mod tests {
             is_fetching_next_page: false,
             has_more_rows: false,
             invalid_query_error: None,
-            selection_anchor: None,
             ..Default::default()
         };
 
@@ -2429,5 +2421,78 @@ mod tests {
         };
         handle_mouse_sync(&mut app, drag_border);
         assert_eq!(app.actions_panel_pct, 35, "Drag must resize pane");
+    }
+
+    #[test]
+    fn test_mouse_click_and_drag_in_query_bar_focuses_and_selects() {
+        let mut app = sample_app();
+        app.actions_panel_pct = 18;
+        app.screen = Screen::Actions(ActionState {
+            catalog: "iceberg".to_string(),
+            schema: "sales".to_string(),
+            table: "orders".to_string(),
+            selected: crate::app::Action::TableView.index(),
+            query_buffer: "SELECT * FROM orders".to_string(),
+            query_cursor: 20,
+            results: Some(ResultsState {
+                query_buffer: "SELECT * FROM orders".to_string(),
+                query_cursor: 20,
+                is_paginated: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        if let Screen::Actions(ref s) = app.screen
+            && let Some(ref r) = s.results
+        {
+            r.query_editor.set_internal_clipboard();
+        }
+
+        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((100, 30));
+        let (qx, qy, _, _, _) = query_bar_layout(&app, term_w, term_h).expect("query bar layout");
+        // Editor text starts at qx + 1 (border) + 7 (" SQL > ")
+        let text_x = qx + 8;
+        let text_y = qy + 1;
+
+        handle_mouse_sync(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: text_x,
+                row: text_y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.mode, Mode::QueryInput);
+        assert_eq!(app.query_vim_mode(), VimMode::Insert);
+        assert!(app.is_dragging_query_select);
+
+        handle_mouse_sync(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: text_x + 5,
+                row: text_y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        handle_mouse_sync(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: text_x + 5,
+                row: text_y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(!app.is_dragging_query_select);
+        assert_eq!(app.query_vim_mode(), VimMode::Visual);
+        let Screen::Actions(ref s) = app.screen else {
+            panic!()
+        };
+        assert_eq!(
+            s.results.as_ref().unwrap().query_editor.selected_text().as_deref(),
+            Some("SELECT")
+        );
     }
 }
