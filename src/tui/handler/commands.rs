@@ -570,7 +570,7 @@ pub fn dispatch_command(
                 offset: 0,
                 page_size: 100,
                 is_fetching_next_page: false,
-                has_more_rows: true,
+                has_more_rows: is_paginated,
                 invalid_query_error: None,
                 filters: filters.clone(),
                 total_count: cached_total,
@@ -578,6 +578,9 @@ pub fn dispatch_command(
                 table_count: cached_table_count,
                 ..Default::default()
             };
+            res_state
+                .query_editor
+                .sync_from_buffer(&res_state.query_buffer, res_state.query_cursor);
 
             if let Screen::Actions(ref mut a) = app.screen {
                 a.query_buffer = query_buffer.clone();
@@ -1126,10 +1129,11 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                 && action_state.table == table
             {
                 let table_view_idx = Action::TableView.index();
-                let should_run_table_view = action_state.pending_action == Some(table_view_idx)
-                    || (action_state.selected == table_view_idx
-                        && action_state.results.is_none()
-                        && action_state.drilldown.is_none());
+                let should_run_table_view = action_state.custom_sql.is_none()
+                    && (action_state.pending_action == Some(table_view_idx)
+                        || (action_state.selected == table_view_idx
+                            && action_state.results.is_none()
+                            && action_state.drilldown.is_none()));
 
                 if should_run_table_view {
                     action_state.pending_action = None;
@@ -1184,10 +1188,12 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                             column: first_col,
                         });
                     }
-                } else if matches!(
-                    ACTIONS.get(action_state.selected).map(|(_, _, a)| a),
-                    Some(Action::TableDDL)
-                ) && action_state.results.is_none()
+                } else if action_state.custom_sql.is_none()
+                    && matches!(
+                        ACTIONS.get(action_state.selected).map(|(_, _, a)| a),
+                        Some(Action::TableDDL)
+                    )
+                    && action_state.results.is_none()
                 {
                     action_state.pending_action = None;
                     super::navigation::populate_table_ddl_results(action_state);
@@ -1236,7 +1242,8 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                 // All Table View waits for the column list so schema-aware
                 // flattening and any Parquet-drift fallback have column metadata
                 // ready before the first page runs.
-                if action_state.selected == Action::AllTableView.index()
+                if action_state.custom_sql.is_none()
+                    && action_state.selected == Action::AllTableView.index()
                     && action_state.results.is_none()
                 {
                     let query = Action::AllTableView.build_query(&catalog, &schema, &table);
@@ -1404,6 +1411,9 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                         hidden_columns: hidden_cols,
                         ..Default::default()
                     };
+                    res_state
+                        .query_editor
+                        .sync_from_buffer(&res_state.query_buffer, res_state.query_cursor);
 
                     // Keep the grid's sort across re-runs of the same view
                     // (filters, hidden columns, custom SQL), like its filters.
@@ -1549,6 +1559,9 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                         table_count: None,
                         ..Default::default()
                     };
+                    res_state
+                        .query_editor
+                        .sync_from_buffer(&res_state.query_buffer, res_state.query_cursor);
 
                     let cur_selected = if let Screen::Actions(ref a) = app.screen {
                         a.selected

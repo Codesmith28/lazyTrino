@@ -66,6 +66,23 @@ pub fn trigger_action(app: &mut App, action_idx: usize) -> Option<Command> {
     if let Screen::Actions(ref mut s) = app.screen {
         let action = &ACTIONS[action_idx].2;
 
+        if s.table.is_empty() && s.custom_sql.is_some() {
+            if matches!(action, Action::TableView) {
+                s.selected = action_idx;
+                if app.active_panel != ActivePanel::MainViewer {
+                    app.mouse_selection_anchor = None;
+                    app.mouse_selection_current = None;
+                }
+                app.active_panel = ActivePanel::MainViewer;
+                return None;
+            }
+            app.set_notice(
+                crate::app::NoticeKind::Error,
+                "Table actions require a selected table",
+            );
+            return None;
+        }
+
         if s.metadata_loading && matches!(action, Action::Partitions | Action::Schema) {
             s.selected = action_idx;
             s.pending_action = Some(action_idx);

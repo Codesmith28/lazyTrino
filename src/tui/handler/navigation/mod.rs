@@ -86,38 +86,44 @@ pub fn go_back(app: &mut App) {
             }))
         }
         Screen::Actions(s) => {
-            let cat = s.catalog.clone();
-            let schema_name = s.schema.clone();
-            app.cached_action_states.insert(
-                (cat.clone(), schema_name.clone(), s.table.clone()),
-                s.clone(),
-            );
-            app.last_selected_action.insert(
-                (cat.clone(), schema_name.clone(), s.table.clone()),
-                s.selected,
-            );
-            let tables = app
-                .tables
-                .get(&(cat.clone(), schema_name.clone()))
-                .cloned()
-                .unwrap_or_default();
-            let idx = tables
-                .iter()
-                .position(|t| t.trim() == s.table.trim())
-                .unwrap_or_else(|| {
-                    app.last_selected_table
-                        .get(&(cat.clone(), schema_name.clone()))
-                        .copied()
-                        .unwrap_or(0)
-                });
-            app.last_selected_table
-                .insert((cat.clone(), schema_name.clone()), idx);
-            Some(Screen::Table(TableState {
-                catalog: cat,
-                schema: schema_name,
-                items: tables,
-                selected: idx,
-            }))
+            if let Some(prev) = app.navigation_stack.pop() {
+                Some(prev)
+            } else {
+                let cat = s.catalog.clone();
+                let schema_name = s.schema.clone();
+                if !s.table.is_empty() {
+                    app.cached_action_states.insert(
+                        (cat.clone(), schema_name.clone(), s.table.clone()),
+                        s.clone(),
+                    );
+                    app.last_selected_action.insert(
+                        (cat.clone(), schema_name.clone(), s.table.clone()),
+                        s.selected,
+                    );
+                }
+                let tables = app
+                    .tables
+                    .get(&(cat.clone(), schema_name.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                let idx = tables
+                    .iter()
+                    .position(|t| t.trim() == s.table.trim())
+                    .unwrap_or_else(|| {
+                        app.last_selected_table
+                            .get(&(cat.clone(), schema_name.clone()))
+                            .copied()
+                            .unwrap_or(0)
+                    });
+                app.last_selected_table
+                    .insert((cat.clone(), schema_name.clone()), idx);
+                Some(Screen::Table(TableState {
+                    catalog: cat,
+                    schema: schema_name,
+                    items: tables,
+                    selected: idx,
+                }))
+            }
         }
         Screen::Connect(_) => None,
     };

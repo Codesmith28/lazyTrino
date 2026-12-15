@@ -54,8 +54,18 @@ pub(in crate::tui) fn ui(frame: &mut Frame, app: &App) {
                 matches!(app.mode, Mode::Search) && !matches!(app.screen, Screen::Help);
             let inner_w = outer_chunks[0].width.saturating_sub(2).max(1) as usize;
             let search_height = if search_active {
-                let total_chars = 3 + app.search_query.len();
-                let lines = total_chars.div_ceil(inner_w);
+                let lines: usize = if app.search_query.is_empty() {
+                    1
+                } else {
+                    app.search_query
+                        .split('\n')
+                        .enumerate()
+                        .map(|(idx, line)| {
+                            let prefix = if idx == 0 { 3 } else { 0 };
+                            (prefix + line.chars().count()).max(1).div_ceil(inner_w)
+                        })
+                        .sum()
+                };
                 (lines as u16 + 2).clamp(3, 8)
             } else {
                 3
@@ -158,7 +168,8 @@ pub(in crate::tui) fn ui(frame: &mut Frame, app: &App) {
         if selected_idx < crate::app::ACTIONS.len() {
             let action = &crate::app::ACTIONS[selected_idx].2;
             let table_name = match effective_screen {
-                Screen::Actions(a) => a.table.as_str(),
+                Screen::Actions(a) if !a.table.is_empty() => a.table.as_str(),
+                Screen::Actions(_) => "Ad-hoc SQL",
                 _ => "",
             };
             let (is_metadata_loading, is_ddl_loading, has_pending_action) = match effective_screen {

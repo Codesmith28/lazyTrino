@@ -294,6 +294,20 @@ fn is_native_copy_chord(code: KeyCode, mods: KeyModifiers) -> bool {
             && (mods.contains(KeyModifiers::SHIFT) || code == KeyCode::Char('C'))))
 }
 
+pub fn handle_paste_sync(app: &mut App, text: String) -> Option<Command> {
+    match app.mode {
+        Mode::Search => {
+            query::handle_search_paste(app, &text);
+            None
+        }
+        Mode::QueryInput => {
+            query::handle_query_paste(app, &text);
+            None
+        }
+        _ => None,
+    }
+}
+
 pub fn handle_key_sync(app: &mut App, key: KeyEvent) -> Option<Command> {
     preserve_public_api_symbols();
     app.sync_search_scope();

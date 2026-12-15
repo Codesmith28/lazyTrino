@@ -320,6 +320,12 @@ impl QueryEditor {
         inner.insert_sel_anchor = Some(Index2::new(0, 0));
     }
 
+    pub fn paste(&self, raw: &str) {
+        let mut inner = self.inner.borrow_mut();
+        paste_text(&mut inner, raw);
+        refresh_sync_after_edit(&mut inner, true);
+    }
+
     pub fn cursor_screen_position(&self) -> Option<Position> {
         self.inner.borrow().state.cursor_screen_position()
     }

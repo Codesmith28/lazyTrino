@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::*;
 
@@ -51,6 +51,142 @@ pub fn extract_from_tables(sql: &str) -> Vec<String> {
     tables
 }
 
+fn skip_leading_sql_comments_and_ws(mut input: &str) -> &str {
+    loop {
+        let trimmed = input.trim_start();
+        if let Some(after_line) = trimmed.strip_prefix("--") {
+            match after_line.find('\n') {
+                Some(idx) => input = &after_line[idx + 1..],
+                None => return "",
+            }
+        } else if let Some(after_block) = trimmed.strip_prefix("/*") {
+            match after_block.find("*/") {
+                Some(idx) => input = &after_block[idx + 2..],
+                None => return "",
+            }
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn leading_sql_keyword(input: &str) -> Option<(String, &str)> {
+    let rest = skip_leading_sql_comments_and_ws(input);
+    let first_end = rest.find(|c: char| c.is_whitespace() || c == '(')?;
+    let keyword = &rest[..first_end];
+    let after = &rest[first_end..];
+    if keyword.is_empty() || after.trim().is_empty() {
+        return None;
+    }
+    Some((keyword.to_ascii_uppercase(), after))
+}
+
+/// Returns true when the search bar text is an executable SQL statement
+/// rather than a catalog/schema/table substring filter.
+pub fn is_sql_query(input: &str) -> bool {
+    let Some((kw, _)) = leading_sql_keyword(input) else {
+        return false;
+    };
+    matches!(
+        kw.as_str(),
+        "SELECT" | "WITH" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "VALUES" | "TABLE"
+    )
+}
+
+fn strip_sql_identifier_quotes(part: &str) -> Option<String> {
+    let trimmed = part.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for quote in ['"', '`', '\''] {
+        if trimmed.len() >= 2 && trimmed.starts_with(quote) && trimmed.ends_with(quote) {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            if inner.is_empty() {
+                return None;
+            }
+            let escaped = format!("{quote}{quote}");
+            return Some(inner.replace(&escaped, &quote.to_string()));
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn split_qualified_identifier(ident: &str) -> Option<Vec<String>> {
+    let clean = ident.trim().trim_end_matches(';').trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut raw_parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote: Option<char> = None;
+    let chars: Vec<(usize, char)> = clean.char_indices().collect();
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let (byte_i, ch) = chars[idx];
+        match in_quote {
+            Some(q) if ch == q => {
+                if idx + 1 < chars.len() && chars[idx + 1].1 == q {
+                    idx += 2;
+                    continue;
+                }
+                in_quote = None;
+            }
+            Some(_) => {}
+            None if matches!(ch, '"' | '`' | '\'') => {
+                in_quote = Some(ch);
+            }
+            None if ch == '.' => {
+                raw_parts.push(&clean[start..byte_i]);
+                start = byte_i + 1;
+            }
+            None => {}
+        }
+        idx += 1;
+    }
+    raw_parts.push(&clean[start..]);
+
+    let mut out = Vec::with_capacity(raw_parts.len());
+    for part in raw_parts {
+        out.push(strip_sql_identifier_quotes(part)?);
+    }
+    Some(out)
+}
+
+/// Resolves an unambiguous `(catalog, schema, table)` scope for a SQL query
+/// launched from a Phase 1 browser screen, or `("", "", "")` for ad-hoc SQL
+/// (`SELECT 1`, `SHOW CATALOGS`, `WITH` CTEs, multi-table `JOIN`, `VALUES`,
+/// `EXPLAIN`, or unqualified tables when catalog/schema aren't in scope).
+pub fn resolve_query_target(sql: &str, screen: &Screen) -> (String, String, String) {
+    if let Some((kw, _)) = leading_sql_keyword(sql)
+        && matches!(kw.as_str(), "WITH" | "SHOW" | "VALUES" | "EXPLAIN")
+    {
+        return (String::new(), String::new(), String::new());
+    }
+
+    let tables = extract_from_tables(sql);
+    if tables.len() != 1 {
+        return (String::new(), String::new(), String::new());
+    }
+
+    let Some(parts) = split_qualified_identifier(&tables[0]) else {
+        return (String::new(), String::new(), String::new());
+    };
+
+    match parts.as_slice() {
+        [cat, sch, tbl] => (cat.clone(), sch.clone(), tbl.clone()),
+        [sch, tbl] => match screen {
+            Screen::Schema(s) => (s.catalog.clone(), sch.clone(), tbl.clone()),
+            Screen::Table(t) => (t.catalog.clone(), sch.clone(), tbl.clone()),
+            _ => (String::new(), String::new(), String::new()),
+        },
+        [tbl] => match screen {
+            Screen::Table(t) => (t.catalog.clone(), t.schema.clone(), tbl.clone()),
+            _ => (String::new(), String::new(), String::new()),
+        },
+        _ => (String::new(), String::new(), String::new()),
+    }
+}
+
 pub fn validate_and_build_query(
     user_input: &str,
     catalog: &str,
@@ -58,6 +194,12 @@ pub fn validate_and_build_query(
     table: &str,
 ) -> Result<String, String> {
     let trimmed = user_input.trim();
+    if catalog.is_empty() || schema.is_empty() || table.is_empty() {
+        if trimmed.is_empty() {
+            return Err("Invalid query: Please enter a SQL query to run.".to_string());
+        }
+        return Ok(trimmed.to_string());
+    }
     if trimmed.is_empty() {
         return Ok(crate::trino::queries::page_query(
             catalog, schema, table, 0, 100,
@@ -100,30 +242,194 @@ pub fn validate_and_build_query(
     Ok(trimmed.to_string())
 }
 
+fn launch_sql_from_search(app: &mut App) -> Option<Command> {
+    let sql = app.search_query.trim().to_string();
+    if sql.is_empty() {
+        return None;
+    }
+
+    super::navigation::sync_list_selected_to_app(app);
+    let (catalog, schema, table) = resolve_query_target(&sql, &app.screen);
+    app.navigation_stack.push(app.screen.clone());
+
+    app.search_query.clear();
+    app.search_pane = None;
+    app.search_all_selected = false;
+    app.help_scroll = 0;
+    app.mode = Mode::Normal;
+
+    let res = ResultsState {
+        loading: true,
+        catalog: catalog.clone(),
+        schema: schema.clone(),
+        table: table.clone(),
+        query_buffer: sql.clone(),
+        query_cursor: sql.len(),
+        is_paginated: false,
+        has_more_rows: false,
+        ..Default::default()
+    };
+    res.query_editor
+        .sync_from_buffer(&res.query_buffer, res.query_cursor);
+
+    let state = ActionState {
+        catalog: catalog.clone(),
+        schema: schema.clone(),
+        table: table.clone(),
+        selected: Action::TableView.index(),
+        results: Some(res),
+        custom_sql: Some(sql.clone()),
+        query_buffer: sql.clone(),
+        query_cursor: sql.len(),
+        ..Default::default()
+    };
+
+    app.partition_tree_lines.clear();
+    app.partition_scroll = 0;
+    app.partition_scroll_h = 0;
+    app.vertical_schema_cols.clear();
+    app.schema_scroll = 0;
+    app.main_panel_pct = 15;
+    app.set_active_panel(ActivePanel::MainViewer);
+    app.set_screen(Screen::Actions(state));
+
+    Some(Command::ExecuteQuery {
+        fresh: false,
+        query: sql,
+        is_paginated: false,
+        catalog,
+        schema,
+        table,
+        filters: Vec::new(),
+    })
+}
+
+pub(super) fn handle_search_paste(app: &mut App, raw: &str) {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let text = normalized.trim_end_matches('\n');
+    if text.is_empty() {
+        return;
+    }
+    if app.search_all_selected {
+        app.search_query.clear();
+        app.search_all_selected = false;
+    }
+    app.search_query.push_str(text);
+    app.bind_search_to_pane();
+    app.help_scroll = 0;
+    super::navigation::reset_list_selected_for_search(app);
+}
+
+pub(super) fn handle_query_paste(app: &mut App, raw: &str) {
+    if let Some(state) = active_query_state_mut(app) {
+        state.query_editor.paste(raw);
+        let (text, cursor) = state.query_editor.text_and_cursor();
+        if text != state.query_buffer {
+            state.invalid_query_error = None;
+        }
+        state.query_buffer = text;
+        state.query_cursor = cursor;
+    }
+    sync_action_query_from_results(app);
+}
+
 pub(super) fn handle_search_mode(app: &mut App, key: KeyEvent) -> Option<Command> {
+    let cmd_mod = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+
+    if cmd_mod {
+        match key.code {
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                app.search_all_selected = !app.search_query.is_empty();
+                return None;
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                if !app.search_query.is_empty() {
+                    copy_to_clipboard(&app.search_query);
+                    app.copied_toast = Some((
+                        app.search_query.chars().take(30).collect(),
+                        std::time::Instant::now(),
+                    ));
+                }
+                return None;
+            }
+            KeyCode::Char('v') | KeyCode::Char('V') => {
+                if let Some(text) = paste_from_clipboard() {
+                    handle_search_paste(app, &text);
+                }
+                return None;
+            }
+            _ => {}
+        }
+    }
+
     if let Some(kind) = super::text_edit::deletion(&key) {
-        super::text_edit::delete_back(&mut app.search_query, kind);
+        if app.search_all_selected {
+            app.search_query.clear();
+            app.search_all_selected = false;
+        } else {
+            super::text_edit::delete_back(&mut app.search_query, kind);
+        }
+        if app.search_query.is_empty() {
+            app.search_pane = None;
+        }
         app.help_scroll = 0;
         super::navigation::reset_list_selected_for_search(app);
         return None;
     }
+
+    if key.code == KeyCode::Delete {
+        if app.search_all_selected {
+            app.search_query.clear();
+            app.search_pane = None;
+            app.search_all_selected = false;
+            app.help_scroll = 0;
+            super::navigation::reset_list_selected_for_search(app);
+        }
+        return None;
+    }
+
     match key.code {
-        KeyCode::Char(c) if !c.is_ascii_control() => {
+        KeyCode::Char(c)
+            if !c.is_ascii_control()
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT) =>
+        {
+            if app.search_all_selected {
+                app.search_query.clear();
+                app.search_all_selected = false;
+            }
             app.search_query.push(c);
             app.bind_search_to_pane();
             app.help_scroll = 0;
             super::navigation::reset_list_selected_for_search(app);
         }
-        KeyCode::Enter | KeyCode::Esc => {
-            if key.code == KeyCode::Esc {
-                app.search_query.clear();
-                app.help_scroll = 0;
-                super::navigation::reset_list_selected_for_search(app);
+        KeyCode::Esc => {
+            app.search_query.clear();
+            app.search_pane = None;
+            app.search_all_selected = false;
+            app.help_scroll = 0;
+            super::navigation::reset_list_selected_for_search(app);
+            app.mode = Mode::Normal;
+            app.set_active_panel(ActivePanel::MainViewer);
+        }
+        code if is_enter_key(code) => {
+            app.search_all_selected = false;
+            if matches!(
+                app.screen,
+                Screen::Catalog(_) | Screen::Schema(_) | Screen::Table(_)
+            ) && is_sql_query(&app.search_query)
+            {
+                return launch_sql_from_search(app);
             }
             app.mode = Mode::Normal;
             app.set_active_panel(ActivePanel::MainViewer);
         }
-        _ => {}
+        _ => {
+            app.search_all_selected = false;
+        }
     }
     None
 }
@@ -731,5 +1037,297 @@ mod tests {
         assert!(
             matches!(cmd, Some(Command::ExecuteQuery { query, .. }) if query.ends_with("LIMIT 50"))
         );
+    }
+
+    fn test_app() -> App {
+        App::new(
+            crate::config::ConnectionConfig {
+                url: "http://localhost:8080".to_string(),
+                user: "test".to_string(),
+                password: String::new(),
+                query_cache_limit: crate::config::DEFAULT_QUERY_CACHE_LIMIT,
+            },
+            false,
+        )
+    }
+
+    #[test]
+    fn search_sql_detection_covers_keywords_comments_whitespace_and_plain_search_words() {
+        for sql in [
+            "SELECT 1",
+            "select * from datalake.sales.orders",
+            "   \n\t with cte as (select 1) select * from cte",
+            "-- fetch catalogs\nSHOW CATALOGS",
+            "/* block comment */\n  describe datalake.sales.orders",
+            "/* a */ /* b */ DESC datalake.sales.orders",
+            "EXPLAIN SELECT * FROM datalake.sales.orders",
+            "VALUES (1, 'ok')",
+            "values(1)",
+            "TABLE datalake.sales.orders",
+        ] {
+            assert!(is_sql_query(sql), "expected SQL query for {sql:?}");
+        }
+
+        for filter in [
+            "",
+            "   ",
+            "orders",
+            "table",
+            "table_a",
+            "values",
+            "select",
+            "show",
+            "table ",
+            "-- only a comment",
+            "/* unclosed comment SELECT 1",
+        ] {
+            assert!(!is_sql_query(filter), "expected plain filter for {filter:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_query_target_resolves_scoped_single_tables_and_leaves_adhoc_empty() {
+        let cat_screen = Screen::Catalog(CatalogState {
+            items: Vec::new(),
+            selected: 0,
+        });
+        let sch_screen = Screen::Schema(SchemaState {
+            catalog: "datalake".into(),
+            items: Vec::new(),
+            selected: 0,
+        });
+        let tbl_screen = Screen::Table(TableState {
+            catalog: "datalake".into(),
+            schema: "sales".into(),
+            items: Vec::new(),
+            selected: 0,
+        });
+
+        assert_eq!(
+            resolve_query_target("SELECT * FROM datalake.sales.orders", &cat_screen),
+            ("datalake".into(), "sales".into(), "orders".into())
+        );
+        assert_eq!(
+            resolve_query_target(
+                "SELECT * FROM \"datalake\".\"sales\".\"orders\" LIMIT 10",
+                &cat_screen
+            ),
+            ("datalake".into(), "sales".into(), "orders".into())
+        );
+        assert_eq!(
+            resolve_query_target("SELECT * FROM sales.orders", &sch_screen),
+            ("datalake".into(), "sales".into(), "orders".into())
+        );
+        assert_eq!(
+            resolve_query_target("SELECT * FROM sales.orders", &cat_screen),
+            (String::new(), String::new(), String::new())
+        );
+        assert_eq!(
+            resolve_query_target("SELECT * FROM orders", &tbl_screen),
+            ("datalake".into(), "sales".into(), "orders".into())
+        );
+        assert_eq!(
+            resolve_query_target("SELECT * FROM orders", &sch_screen),
+            (String::new(), String::new(), String::new())
+        );
+
+        for adhoc in [
+            "SELECT 1",
+            "SHOW CATALOGS",
+            "SHOW TABLES FROM sales",
+            "WITH cte AS (SELECT * FROM datalake.sales.orders) SELECT * FROM cte",
+            "SELECT * FROM datalake.sales.orders JOIN datalake.sales.items ON true",
+            "VALUES (1, 2)",
+            "EXPLAIN SELECT * FROM datalake.sales.orders",
+        ] {
+            assert_eq!(
+                resolve_query_target(adhoc, &tbl_screen),
+                (String::new(), String::new(), String::new()),
+                "expected ad-hoc scope for {adhoc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_enter_runs_sql_opens_viewer_and_go_back_restores_browser_screen() {
+        let mut app = test_app();
+        app.catalogs = vec!["datalake".into(), "analytics".into()];
+        app.screen = Screen::Catalog(CatalogState {
+            items: app.catalogs.clone(),
+            selected: 1,
+        });
+        app.mode = Mode::Search;
+        crate::tui::handler::handle_paste_sync(&mut app, "  SELECT 1  ".into());
+
+        let cmd = handle_search_mode(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            cmd,
+            Some(Command::ExecuteQuery {
+                fresh: false,
+                ref query,
+                is_paginated: false,
+                ref catalog,
+                ref schema,
+                ref table,
+                ..
+            }) if query == "SELECT 1" && catalog.is_empty() && schema.is_empty() && table.is_empty()
+        ));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.active_panel, ActivePanel::MainViewer);
+        assert!(matches!(
+            &app.screen,
+            Screen::Actions(s)
+                if s.custom_sql.as_deref() == Some("SELECT 1")
+                    && s.query_buffer == "SELECT 1"
+                    && s.results.as_ref().is_some_and(|r| !r.is_paginated && r.query_buffer == "SELECT 1")
+        ));
+
+        super::super::navigation::go_back(&mut app);
+        assert!(matches!(
+            &app.screen,
+            Screen::Catalog(c) if c.items == vec!["datalake", "analytics"]
+        ));
+    }
+
+    #[test]
+    fn search_enter_with_scoped_table_populates_target_and_returns_to_origin_screen() {
+        let mut app = test_app();
+        app.screen = Screen::Schema(SchemaState {
+            catalog: "datalake".into(),
+            items: vec!["sales".into()],
+            selected: 0,
+        });
+        app.mode = Mode::Search;
+        crate::tui::handler::handle_paste_sync(&mut app, "SELECT * FROM sales.orders".into());
+
+        let cmd = handle_search_mode(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            cmd,
+            Some(Command::ExecuteQuery {
+                ref catalog,
+                ref schema,
+                ref table,
+                is_paginated: false,
+                ..
+            }) if catalog == "datalake" && schema == "sales" && table == "orders"
+        ));
+
+        super::super::navigation::go_back(&mut app);
+        assert!(matches!(
+            &app.screen,
+            Screen::Schema(s) if s.catalog == "datalake"
+        ));
+        assert!(
+            !app.cached_action_states.contains_key(&(
+                "datalake".into(),
+                "sales".into(),
+                "orders".into()
+            )),
+            "Search-launched scoped viewer must not pollute cached_action_states on go_back"
+        );
+    }
+
+    #[test]
+    fn search_enter_with_plain_filter_preserves_filter_on_browser_screen() {
+        let mut app = test_app();
+        app.catalogs = vec!["datalake".into(), "orders_db".into()];
+        app.screen = Screen::Catalog(CatalogState {
+            items: app.catalogs.clone(),
+            selected: 0,
+        });
+        app.mode = Mode::Search;
+        crate::tui::handler::handle_paste_sync(&mut app, "orders".into());
+
+        let cmd = handle_search_mode(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(cmd.is_none());
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.search_query, "orders");
+        assert!(matches!(&app.screen, Screen::Catalog(_)));
+    }
+
+    #[test]
+    fn search_mode_supports_paste_select_all_and_editing_chords() {
+        let mut app = test_app();
+        app.screen = Screen::Catalog(CatalogState {
+            items: Vec::new(),
+            selected: 0,
+        });
+        app.mode = Mode::Search;
+
+        crate::tui::handler::handle_paste_sync(&mut app, "-- header\nSELECT 1\n".into());
+        assert_eq!(app.search_query, "-- header\nSELECT 1");
+        assert!(is_sql_query(&app.search_query));
+
+        // Ctrl+A selects all instead of pushing 'a'
+        handle_search_mode(&mut app, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(app.search_all_selected);
+        assert_eq!(app.search_query, "-- header\nSELECT 1");
+
+        // Typing replaces selection cleanly
+        handle_search_mode(&mut app, KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE));
+        assert!(!app.search_all_selected);
+        assert_eq!(app.search_query, "S");
+
+        // Ctrl+V / Super+V without matching literal char push does not insert 'v'
+        crate::tui::handler::handle_paste_sync(&mut app, "HOW CATALOGS".into());
+        assert_eq!(app.search_query, "SHOW CATALOGS");
+
+        // Ctrl+W removes last word; Ctrl+U clears line
+        handle_search_mode(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.search_query, "SHOW ");
+        handle_search_mode(&mut app, KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(app.search_query.is_empty());
+    }
+
+    #[test]
+    fn adhoc_query_viewer_supports_query_bar_edits_and_skips_table_metadata_refresh() {
+        assert_eq!(
+            validate_and_build_query("SHOW CATALOGS", "", "", ""),
+            Ok("SHOW CATALOGS".to_string())
+        );
+        assert!(validate_and_build_query("   ", "", "", "").is_err());
+
+        let mut app = test_app();
+        app.screen = Screen::Catalog(CatalogState {
+            items: Vec::new(),
+            selected: 0,
+        });
+        app.mode = Mode::Search;
+        crate::tui::handler::handle_paste_sync(&mut app, "SELECT 1".into());
+        let _ = handle_search_mode(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        // Open query bar via 'q' and edit SQL to SHOW CATALOGS
+        crate::tui::handler::navigation::actions_keys(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.mode, Mode::QueryInput);
+
+        handle_query_input_mode(&mut app, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        crate::tui::handler::handle_paste_sync(&mut app, "SHOW CATALOGS".into());
+        let cmd = handle_query_input_mode(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            cmd,
+            Some(Command::ExecuteQuery { ref query, is_paginated: false, .. }) if query == "SHOW CATALOGS"
+        ));
+
+        // Refresh re-runs the query without FetchTableMetadata
+        let refresh_cmd = crate::tui::handler::navigation::refresh::refresh_current_view(&mut app);
+        assert!(matches!(
+            refresh_cmd,
+            Some(Command::Batch(ref cmds))
+                if cmds.len() == 1
+                    && matches!(&cmds[0], Command::ExecuteQuery { query, .. } if query == "SHOW CATALOGS")
+        ));
     }
 }

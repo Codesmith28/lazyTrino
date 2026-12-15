@@ -100,7 +100,7 @@ pub fn cursor_line_and_col(
 pub fn render_search_bar(frame: &mut Frame, area: Rect, app: &App) {
     let is_editing = matches!(app.mode, Mode::Search);
     let title = if is_editing {
-        " Search [/] [Typing — Enter/Esc to finish] "
+        " Search [/] [Filter or SQL — Enter:run/done, Esc:clear] "
     } else {
         " Search [/] "
     };
@@ -116,34 +116,47 @@ pub fn render_search_bar(frame: &mut Frame, area: Rect, app: &App) {
 
     let (lines, cursor_line, cursor_col) = if app.search_query.is_empty() {
         let span = Span::styled(
-            "Type / to filter catalogs, schemas, tables...",
+            "Type / to filter or enter SQL (SELECT, SHOW, WITH...)",
             theme::muted_style(),
         );
         (vec![Line::from(vec![Span::raw(" / "), span])], 0, 3)
     } else {
-        let chunks = chunk_query_buffer(&app.search_query, line0_cap, inner_width);
+        let text_style = if app.search_all_selected {
+            theme::query_selection_style()
+        } else {
+            theme::bold_text_style()
+        };
         let mut lines = Vec::new();
-        for (line_idx, (_, _, chunk_str)) in chunks.iter().enumerate() {
-            if line_idx == 0 {
-                lines.push(Line::from(vec![
-                    Span::raw(" / "),
-                    Span::styled(*chunk_str, theme::bold_text_style()),
-                ]));
-            } else {
-                lines.push(Line::from(vec![Span::styled(
-                    *chunk_str,
-                    theme::bold_text_style(),
-                )]));
+        let mut last_line_chars = 0usize;
+        for (raw_idx, raw_line) in app.search_query.split('\n').enumerate() {
+            let cap = if raw_idx == 0 { line0_cap } else { inner_width };
+            let chunks = chunk_query_buffer(raw_line, cap, inner_width);
+            for (chunk_idx, (_, _, chunk_str)) in chunks.iter().enumerate() {
+                last_line_chars = chunk_str.chars().count();
+                if raw_idx == 0 && chunk_idx == 0 {
+                    lines.push(Line::from(vec![
+                        Span::raw(" / "),
+                        Span::styled(*chunk_str, text_style),
+                    ]));
+                    last_line_chars += 3;
+                } else {
+                    lines.push(Line::from(vec![Span::styled(*chunk_str, text_style)]));
+                }
             }
         }
-        let (cline, ccol) = cursor_line_and_col(
-            &app.search_query,
-            app.search_query.len(),
-            line0_cap,
-            inner_width,
-            3,
-        );
-        (lines, cline, ccol)
+        if app.search_query.contains('\n') {
+            let cline = lines.len().saturating_sub(1);
+            (lines, cline, last_line_chars)
+        } else {
+            let (cline, ccol) = cursor_line_and_col(
+                &app.search_query,
+                app.search_query.len(),
+                line0_cap,
+                inner_width,
+                3,
+            );
+            (lines, cline, ccol)
+        }
     };
 
     let visible_lines = area.height.saturating_sub(2).max(1) as usize;
@@ -179,6 +192,8 @@ pub fn render_query_bar(frame: &mut Frame, area: Rect, app: &App) {
                 crate::app::ACTIONS.get(state.selected).map(|(_, _, a)| a),
                 Some(crate::app::Action::TableView | crate::app::Action::AllTableView)
             ) && (state.drilldown.as_ref().is_some_and(|d| d.is_leaf())
+                    || state.custom_sql.is_some()
+                    || state.table.is_empty()
                     || state.results.as_ref().is_some_and(|results| results.is_paginated))
     );
 
@@ -186,6 +201,7 @@ pub fn render_query_bar(frame: &mut Frame, area: Rect, app: &App) {
         Screen::Actions(state) if !state.table.is_empty() => {
             format!(" — {} › {} › {} ", state.catalog, state.schema, state.table)
         }
+        Screen::Actions(_) => " — Ad-hoc SQL ".to_string(),
         _ => " ".to_string(),
     };
 
@@ -421,5 +437,63 @@ mod tests {
         assert_eq!(query_bar_height("SELECT 1\nFROM t\nWHERE 1=1", 40, true), 5);
         let many_lines = (0..10).map(|i| format!("col_{i}")).collect::<Vec<_>>().join("\n");
         assert_eq!(query_bar_height(&many_lines, 40, true), 7);
+    }
+
+    #[test]
+    fn query_bar_enables_editing_and_shows_adhoc_scope_for_search_sql() {
+        let mut app = App::new(crate::config::ConnectionConfig::default(), false);
+        app.screen = Screen::Actions(crate::app::ActionState {
+            selected: crate::app::Action::TableView.index(),
+            custom_sql: Some("SELECT 1".into()),
+            query_buffer: "SELECT 1".into(),
+            query_cursor: 8,
+            results: Some(ResultsState {
+                query_buffer: "SELECT 1".into(),
+                query_cursor: 8,
+                is_paginated: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let mut term = Terminal::new(TestBackend::new(100, 3)).unwrap();
+        term.draw(|f| render_query_bar(f, Rect::new(0, 0, 100, 3), &app))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let title: String = (0..100).map(|x| buf.cell((x, 0)).unwrap().symbol()).collect();
+        assert!(title.contains("Ad-hoc SQL"), "unexpected title: {title}");
+        assert!(
+            title.contains("[Press 'q' or ':' to write query]"),
+            "query bar should be enabled for ad-hoc SQL: {title}"
+        );
+    }
+
+    #[test]
+    fn render_search_bar_shows_sql_hint_and_selection_style() {
+        let mut app = App::new(crate::config::ConnectionConfig::default(), false);
+        app.mode = Mode::Search;
+
+        let mut term = Terminal::new(TestBackend::new(100, 3)).unwrap();
+        term.draw(|f| render_search_bar(f, Rect::new(0, 0, 100, 3), &app))
+            .unwrap();
+        let row0: String = (0..100)
+            .map(|x| term.backend().buffer().cell((x, 0)).unwrap().symbol())
+            .collect();
+        let row1: String = (0..100)
+            .map(|x| term.backend().buffer().cell((x, 1)).unwrap().symbol())
+            .collect();
+        assert!(row0.contains("Filter or SQL"));
+        assert!(row1.contains("SELECT, SHOW, WITH"));
+
+        app.search_query = "SELECT 1".into();
+        app.search_all_selected = true;
+        term.draw(|f| render_search_bar(f, Rect::new(0, 0, 100, 3), &app))
+            .unwrap();
+        let cell_style = term.backend().buffer().cell((4, 1)).unwrap().style();
+        assert!(
+            cell_style
+                .add_modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
     }
 }

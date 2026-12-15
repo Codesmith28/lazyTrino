@@ -19,8 +19,9 @@ pub mod theme;
 use anyhow::Result;
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{
@@ -69,6 +70,7 @@ fn restore_terminal() {
         out,
         LeaveAlternateScreen,
         DisableMouseCapture,
+        DisableBracketedPaste,
         crossterm::cursor::Show
     );
 }
@@ -87,7 +89,12 @@ pub async fn run(app: &mut App) -> Result<()> {
     install_panic_hook();
     enable_raw_mode()?;
     let mut stderr = stdout();
-    execute!(stderr, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stderr,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
 
     // On terminals speaking the kitty keyboard protocol, ask for unambiguous
     // key reports. Without this Ctrl+Shift+C is indistinguishable from Ctrl+C
@@ -114,7 +121,8 @@ pub async fn run(app: &mut App) -> Result<()> {
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableBracketedPaste
     )?;
     terminal.show_cursor()?;
 
@@ -179,6 +187,12 @@ async fn run_loop(
                 }
                 Event::Mouse(mouse) => {
                     let cmd = handler::handle_mouse_sync(app, mouse);
+                    if let Some(cmd) = cmd {
+                        handler::dispatch_command(app, cmd, &tx);
+                    }
+                }
+                Event::Paste(text) => {
+                    let cmd = handler::handle_paste_sync(app, text);
                     if let Some(cmd) = cmd {
                         handler::dispatch_command(app, cmd, &tx);
                     }

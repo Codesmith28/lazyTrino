@@ -1423,12 +1423,17 @@ impl Action {
 pub struct App {
     pub screen: Screen,
     pub prev_screen: Option<Box<Screen>>,
+    /// Screens pushed before jumping straight from Phase 1 Search into `Screen::Actions`,
+    /// popped by `go_back` so `Esc`/`Backspace`/`h` returns to the originating browser screen.
+    pub navigation_stack: Vec<Screen>,
     pub mode: Mode,
     pub should_quit: bool,
     pub number_buffer: String,
     pub search_query: String,
     /// Pane the current `search_query` was typed in; see `sync_search_scope`.
     pub search_pane: Option<String>,
+    /// True after `Ctrl+A` / `Super+A` in `Mode::Search` until edited or cleared.
+    pub search_all_selected: bool,
     pub loading: bool,
     pub trino_client: Option<TrinoClient>,
     pub config: ConnectionConfig,
@@ -1514,11 +1519,13 @@ impl App {
                 error: None,
             }),
             prev_screen: None,
+            navigation_stack: Vec::new(),
             mode: Mode::Normal,
             should_quit: false,
             number_buffer: String::new(),
             search_query: String::new(),
             search_pane: None,
+            search_all_selected: false,
             loading: false,
             trino_client: None,
             config,
@@ -1578,6 +1585,9 @@ impl App {
     /// when Parquet schema-drift columns have been discovered on that table,
     /// or an empty list (meaning `SELECT *`) otherwise.
     pub fn safe_columns_for_table(&self, catalog: &str, schema: &str, table: &str) -> Vec<String> {
+        if table.is_empty() {
+            return Vec::new();
+        }
         let matches_active_table = matches!(
             &self.screen,
             Screen::Actions(a)
@@ -1697,6 +1707,7 @@ impl App {
     pub fn sync_search_scope(&mut self) {
         if self.search_query.is_empty() {
             self.search_pane = None;
+            self.search_all_selected = false;
             return;
         }
         let here = self.search_pane_id();
@@ -1704,6 +1715,7 @@ impl App {
             Some(pane) if *pane != here => {
                 self.search_query.clear();
                 self.search_pane = None;
+                self.search_all_selected = false;
                 self.help_scroll = 0;
             }
             Some(_) => {}

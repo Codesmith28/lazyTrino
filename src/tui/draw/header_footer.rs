@@ -43,7 +43,7 @@ pub fn footer_hint(app: &App) -> Option<&'static str> {
         }
         Mode::ExportModal => Some(" c:clipboard  e:CSV file  j/k:move  Enter:confirm  Esc:cancel "),
         Mode::SaveViewPrompt => Some(" Type:name  Bksp:del  Enter:save  Esc:cancel "),
-        Mode::Search => Some(" Type:filter  Bksp:del  Enter:close  Esc:clear "),
+        Mode::Search => Some(" Type:filter/SQL  ^V:paste  ^A:all  Bksp:del  Enter:run/done  Esc:clear "),
         Mode::QueryInput => Some(match app.query_vim_mode() {
             crate::app::VimMode::Insert => {
                 " Enter:run  Esc:normal  ←→↑↓:move  Opt/Alt+←→:word  Cmd+←→:ends  Ctrl+A:all  Ctrl+V:paste "

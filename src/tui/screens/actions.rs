@@ -36,7 +36,7 @@ pub fn render(
     app: &App,
 ) {
     let block = Block::default()
-        .title(if area.width < 25 {
+        .title(if area.width < 25 || table.is_empty() {
             " Menu ".to_string()
         } else {
             format!(" Menu — {table} ")
