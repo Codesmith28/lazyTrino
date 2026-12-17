@@ -119,7 +119,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
     HelpSection {
         title: "Search & Custom Query",
         items: &[
-            "  /                              Search / filter current view or modal",
+            "  /                              Search / filter current view, or run SQL in Phase 1 (SELECT/SHOW/WITH...)",
             "  Opt/Ctrl+Backspace, Ctrl+W     In any text input: delete the previous word",
             "  Cmd+Backspace, Ctrl+U          In any text input: delete to the start of the line",
             "  r                              Refresh: drop cached results and reload the view from Trino",
@@ -132,13 +132,13 @@ const HELP_SECTIONS: &[HelpSection] = &[
     HelpSection {
         title: "Query Bar (vim-style)",
         items: &[
-            "  (opens in INSERT)              Type SQL; Enter runs it; Esc switches to NORMAL mode",
+            "  (opens in INSERT)              Enter runs SQL; Shift+Enter / Alt+Enter / Ctrl+J inserts newline; Esc -> NORMAL",
             "  ← → ↑ ↓ / Home / End           Move (↑ ↓ walk wrapped rows) — in every mode",
             "  Opt/Alt+← →, Ctrl+← →          Word hop (also Opt+b / Opt+f); Cmd+← → jump to start / end",
             "  Opt/Ctrl+Backspace, Ctrl+W     Delete word (insert mode; also Ctrl+H)",
             "  Cmd+Backspace, Ctrl+U          Delete to the start (insert mode)",
             "  NORMAL: h j k l w b e W B E    Motions; 0 ^ $ line ends; gg G; f/F/t/T + char, ; ,",
-            "  NORMAL: d c y + motion         Delete / change / yank; dd cc yy act on the whole query",
+            "  NORMAL: d c y + motion         Delete / change / yank; dd cc yy act on the current line",
             "  NORMAL: iw aw i\" a\" i' a' i( a(  Text objects, e.g. ci' or di(",
             "  NORMAL: x X D C s S r ~        Quick edits; counts work (3x, d2w)",
             "  NORMAL: i a I A / p P / u Ctrl+R  Enter insert / paste / undo / redo",

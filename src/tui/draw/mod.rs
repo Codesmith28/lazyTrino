@@ -53,23 +53,7 @@ pub(in crate::tui) fn ui(frame: &mut Frame, app: &App) {
             let search_active =
                 matches!(app.mode, Mode::Search) && !matches!(app.screen, Screen::Help);
             let inner_w = outer_chunks[0].width.saturating_sub(2).max(1) as usize;
-            let search_height = if search_active {
-                let lines: usize = if app.search_query.is_empty() {
-                    1
-                } else {
-                    app.search_query
-                        .split('\n')
-                        .enumerate()
-                        .map(|(idx, line)| {
-                            let prefix = if idx == 0 { 3 } else { 0 };
-                            (prefix + line.chars().count()).max(1).div_ceil(inner_w)
-                        })
-                        .sum()
-                };
-                (lines as u16 + 2).clamp(3, 8)
-            } else {
-                3
-            };
+            let search_height = search_bar_height(&app.search_query, inner_w, search_active);
 
             let left_chunks = Layout::vertical([
                 Constraint::Length(search_height),
@@ -134,7 +118,8 @@ pub(in crate::tui) fn ui(frame: &mut Frame, app: &App) {
             }
             _ => "",
         };
-        let query_height = query_bar_height(query_buf, inner_w, query_active);
+        let query_height =
+            query_bar_height_with_extra(query_buf, inner_w, query_active, app.query_bar_extra_rows);
 
         let preview_chunks = Layout::vertical([
             Constraint::Length(query_height),

@@ -28,22 +28,105 @@ use crate::tui::theme;
 pub const QUERY_PROMPT: &str = " SQL > ";
 pub const QUERY_PROMPT_WIDTH: usize = 7;
 
-pub fn query_bar_height(buf: &str, inner_w: usize, is_editing: bool) -> u16 {
+pub fn search_bar_height(search_query: &str, inner_w: usize, is_editing: bool) -> u16 {
     if !is_editing {
         return 3;
     }
-    let editor_w = inner_w.saturating_sub(QUERY_PROMPT_WIDTH).max(1);
-    let visual_lines: usize = if buf.is_empty() {
+    let w = inner_w.max(1);
+    let lines: usize = if search_query.is_empty() {
         1
     } else {
-        buf.split('\n')
-            .map(|line| {
-                let w: usize = line.chars().map(|c| c.width().unwrap_or(0)).sum();
-                w.max(1).div_ceil(editor_w)
+        search_query
+            .split('\n')
+            .enumerate()
+            .map(|(idx, line)| {
+                let prefix = if idx == 0 { 3 } else { 0 };
+                let line_w: usize = line.chars().map(|c| c.width().unwrap_or(0)).sum();
+                (prefix + line_w).max(1).div_ceil(w)
             })
             .sum()
     };
-    (visual_lines as u16 + 2).clamp(3, 7)
+    (lines as u16 + 2).clamp(3, 8)
+}
+
+fn char_display_width(c: char) -> usize {
+    if c == '\t' { 2 } else { c.width().unwrap_or(0) }
+}
+
+fn estimate_wrapped_rows(buf: &str, editor_w: usize) -> usize {
+    let editor_w = editor_w.max(1);
+    if buf.is_empty() {
+        return 1;
+    }
+    buf.split('\n')
+        .map(|line| {
+            if line.is_empty() {
+                return 1;
+            }
+            let mut rows = 1usize;
+            let mut col = 0usize;
+            let mut word_w = 0usize;
+            for ch in line.chars() {
+                let cw = char_display_width(ch);
+                if ch.is_whitespace() {
+                    if word_w > 0 {
+                        if col > 0 && col + word_w > editor_w {
+                            rows += 1;
+                            col = 0;
+                        }
+                        while col + word_w > editor_w {
+                            rows += 1;
+                            word_w -= editor_w.saturating_sub(col).max(1);
+                            col = 0;
+                        }
+                        col += word_w;
+                        word_w = 0;
+                    }
+                    if col + cw > editor_w {
+                        rows += 1;
+                        col = cw.min(editor_w);
+                    } else {
+                        col += cw;
+                    }
+                } else {
+                    word_w += cw;
+                }
+            }
+            if word_w > 0 {
+                if col > 0 && col + word_w > editor_w {
+                    rows += 1;
+                    col = 0;
+                }
+                while col + word_w > editor_w {
+                    rows += 1;
+                    word_w -= editor_w.saturating_sub(col).max(1);
+                    col = 0;
+                }
+            }
+            rows
+        })
+        .sum()
+}
+
+pub fn query_bar_height_with_extra(
+    buf: &str,
+    inner_w: usize,
+    is_editing: bool,
+    extra_rows: i16,
+) -> u16 {
+    let base_height = if is_editing || buf.contains('\n') {
+        let editor_w = inner_w.saturating_sub(QUERY_PROMPT_WIDTH).max(1);
+        let visual_lines = estimate_wrapped_rows(buf, editor_w);
+        (visual_lines as u16 + 2).clamp(3, 7)
+    } else {
+        3
+    };
+    (base_height as i32 + extra_rows as i32).clamp(3, 16) as u16
+}
+
+#[cfg(test)]
+pub fn query_bar_height(buf: &str, inner_w: usize, is_editing: bool) -> u16 {
+    query_bar_height_with_extra(buf, inner_w, is_editing, 0)
 }
 
 pub fn chunk_query_buffer(
@@ -60,10 +143,13 @@ pub fn chunk_query_buffer(
 
     while start < buf.len() {
         let mut byte_count = 0;
-        for (char_count, (idx, ch)) in buf[start..].char_indices().enumerate() {
-            if char_count >= cap {
+        let mut width_sum = 0;
+        for (idx, ch) in buf[start..].char_indices() {
+            let cw = ch.width().unwrap_or(0);
+            if byte_count > 0 && width_sum + cw > cap {
                 break;
             }
+            width_sum += cw;
             byte_count = idx + ch.len_utf8();
         }
         let end = start + byte_count;
@@ -85,7 +171,10 @@ pub fn cursor_line_and_col(
     let chunks = chunk_query_buffer(buf, line0_cap, inner_w);
     for (line_idx, (start, end, _)) in chunks.iter().enumerate() {
         if cursor >= *start && (cursor < *end || line_idx == chunks.len() - 1) {
-            let char_offset = buf[*start..cursor.min(*end)].chars().count();
+            let char_offset: usize = buf[*start..cursor.min(*end)]
+                .chars()
+                .map(|c| c.width().unwrap_or(0))
+                .sum();
             let col = if line_idx == 0 {
                 prefix_len + char_offset
             } else {
@@ -132,7 +221,7 @@ pub fn render_search_bar(frame: &mut Frame, area: Rect, app: &App) {
             let cap = if raw_idx == 0 { line0_cap } else { inner_width };
             let chunks = chunk_query_buffer(raw_line, cap, inner_width);
             for (chunk_idx, (_, _, chunk_str)) in chunks.iter().enumerate() {
-                last_line_chars = chunk_str.chars().count();
+                last_line_chars = chunk_str.chars().map(|c| c.width().unwrap_or(0)).sum();
                 if raw_idx == 0 && chunk_idx == 0 {
                     lines.push(Line::from(vec![
                         Span::raw(" / "),
@@ -168,11 +257,13 @@ pub fn render_search_bar(frame: &mut Frame, area: Rect, app: &App) {
     let p = Paragraph::new(lines).block(block).scroll((scroll_y, 0));
     frame.render_widget(p, area);
 
-    if is_editing && cursor_line >= scroll_y as usize {
+    if is_editing && area.width >= 3 && area.height >= 3 && cursor_line >= scroll_y as usize {
         let rel_line = cursor_line - scroll_y as usize;
         let cursor_x = area.x + 1 + (cursor_col as u16);
         let cursor_y = area.y + 1 + (rel_line as u16);
-        if cursor_y < area.y + area.height - 1 && cursor_x < area.x + area.width - 1 {
+        if cursor_y < area.y + area.height.saturating_sub(1)
+            && cursor_x < area.x + area.width.saturating_sub(1)
+        {
             frame.set_cursor_position((cursor_x, cursor_y));
         }
     }
@@ -285,6 +376,17 @@ pub fn render_query_bar(frame: &mut Frame, area: Rect, app: &App) {
         {
             frame.set_cursor_position(pos);
         }
+        let (top_row, total_rows) = res.query_editor.scroll_info();
+        render_query_bar_scroll_indicator(
+            frame,
+            area,
+            top_row,
+            editor_area.height as usize,
+            total_rows,
+            is_editing,
+            is_table_view,
+            app.active_panel == crate::app::ActivePanel::MenuPane,
+        );
     } else {
         let buf = match effective_screen {
             Screen::Actions(state) => state.query_buffer.as_str(),
@@ -307,7 +409,54 @@ pub fn render_query_bar(frame: &mut Frame, area: Rect, app: &App) {
         if is_editing {
             frame.set_cursor_position((editor_area.x, editor_area.y));
         }
+        if !buf.is_empty() {
+            let total_rows = estimate_wrapped_rows(buf, editor_area.width as usize);
+            render_query_bar_scroll_indicator(
+                frame,
+                area,
+                0,
+                editor_area.height as usize,
+                total_rows,
+                is_editing,
+                is_table_view,
+                app.active_panel == crate::app::ActivePanel::MenuPane,
+            );
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_query_bar_scroll_indicator(
+    frame: &mut Frame,
+    area: Rect,
+    top_row: usize,
+    visible_rows: usize,
+    total_rows: usize,
+    is_editing: bool,
+    is_table_view: bool,
+    menu_focused: bool,
+) {
+    if total_rows <= visible_rows || visible_rows == 0 || area.height < 3 {
+        return;
+    }
+    let first = (top_row + 1).min(total_rows);
+    let last = (top_row + visible_rows).min(total_rows);
+    let label = format!(" ↕ {first}-{last}/{total_rows} ");
+    let label_w = label.chars().count() as u16;
+    if area.width <= label_w + 4 {
+        return;
+    }
+    let x = area.x + area.width - 1 - label_w;
+    let y = area.y + area.height - 1;
+    let style = theme::style(theme::query_bar_border_color(
+        is_editing,
+        is_table_view,
+        menu_focused,
+    ));
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(label, style))),
+        Rect::new(x, y, label_w, 1),
+    );
 }
 
 fn render_placeholder(frame: &mut Frame, area: Rect) {
@@ -349,8 +498,12 @@ mod tests {
             .unwrap();
 
         let buf = term.backend().buffer();
-        let row0: String = (0..100).map(|x| buf.cell((x, 0)).unwrap().symbol()).collect();
-        let row1: String = (0..100).map(|x| buf.cell((x, 1)).unwrap().symbol()).collect();
+        let row0: String = (0..100)
+            .map(|x| buf.cell((x, 0)).unwrap().symbol())
+            .collect();
+        let row1: String = (0..100)
+            .map(|x| buf.cell((x, 1)).unwrap().symbol())
+            .collect();
         assert!(row0.contains("INSERT - Enter: run, Esc: normal mode"));
         assert!(row1.contains(" SQL > SELECT id FROM orders"));
         assert_eq!(
@@ -368,7 +521,9 @@ mod tests {
             .draw(|f| render_search_bar(f, Rect::new(0, 0, 60, 3), &app))
             .unwrap();
         let sbuf = sterm.backend().buffer();
-        let srow1: String = (0..60).map(|x| sbuf.cell((x, 1)).unwrap().symbol()).collect();
+        let srow1: String = (0..60)
+            .map(|x| sbuf.cell((x, 1)).unwrap().symbol())
+            .collect();
         assert!(srow1.contains(" / orders"));
     }
 
@@ -397,7 +552,9 @@ mod tests {
             term.draw(|f| render_query_bar(f, Rect::new(0, 0, 100, 3), app))
                 .unwrap();
             let buf = term.backend().buffer();
-            (0..100).map(|x| buf.cell((x, 0)).unwrap().symbol()).collect()
+            (0..100)
+                .map(|x| buf.cell((x, 0)).unwrap().symbol())
+                .collect()
         };
 
         if let Screen::Actions(ref mut s) = app.screen
@@ -435,7 +592,10 @@ mod tests {
         assert_eq!(query_bar_height("SELECT 1", 40, false), 3);
         assert_eq!(query_bar_height("SELECT 1", 40, true), 3);
         assert_eq!(query_bar_height("SELECT 1\nFROM t\nWHERE 1=1", 40, true), 5);
-        let many_lines = (0..10).map(|i| format!("col_{i}")).collect::<Vec<_>>().join("\n");
+        let many_lines = (0..10)
+            .map(|i| format!("col_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert_eq!(query_bar_height(&many_lines, 40, true), 7);
     }
 
@@ -460,7 +620,9 @@ mod tests {
         term.draw(|f| render_query_bar(f, Rect::new(0, 0, 100, 3), &app))
             .unwrap();
         let buf = term.backend().buffer();
-        let title: String = (0..100).map(|x| buf.cell((x, 0)).unwrap().symbol()).collect();
+        let title: String = (0..100)
+            .map(|x| buf.cell((x, 0)).unwrap().symbol())
+            .collect();
         assert!(title.contains("Ad-hoc SQL"), "unexpected title: {title}");
         assert!(
             title.contains("[Press 'q' or ':' to write query]"),
@@ -495,5 +657,88 @@ mod tests {
                 .add_modifier
                 .contains(ratatui::style::Modifier::REVERSED)
         );
+    }
+
+    #[test]
+    fn search_bar_height_and_tiny_area_do_not_panic() {
+        assert_eq!(search_bar_height("anything", 20, false), 3);
+        assert_eq!(search_bar_height("", 20, true), 3);
+        assert_eq!(search_bar_height("orders", 20, true), 3);
+        assert_eq!(search_bar_height("a".repeat(25).as_str(), 20, true), 4);
+
+        let mut app = App::new(crate::config::ConnectionConfig::default(), false);
+        app.mode = Mode::Search;
+        app.search_query = "orders".into();
+        let mut term = Terminal::new(TestBackend::new(10, 5)).unwrap();
+        term.draw(|f| render_search_bar(f, Rect::new(0, 0, 2, 2), &app))
+            .unwrap();
+        term.draw(|f| render_search_bar(f, Rect::new(0, 0, 0, 0), &app))
+            .unwrap();
+    }
+
+    #[test]
+    fn query_bar_height_with_extra_uses_word_wrap_and_clamps_3_to_16() {
+        // Word-boundary wrap: "SELECT long_identifier" at editor_w=10 (inner_w=17) wraps to 2 rows -> height 4.
+        assert_eq!(
+            query_bar_height_with_extra("SELECT long_ident", 17, true, 0),
+            4
+        );
+        // Extra rows expand/shrink within 3..=16.
+        assert_eq!(query_bar_height_with_extra("SELECT 1", 40, true, 5), 8);
+        assert_eq!(query_bar_height_with_extra("SELECT 1", 40, true, 20), 16);
+        assert_eq!(query_bar_height_with_extra("SELECT 1", 40, true, -5), 3);
+        // Multiline query stays visible when not editing.
+        assert_eq!(
+            query_bar_height_with_extra("SELECT 1\nFROM t\nWHERE 1=1", 40, false, 0),
+            5
+        );
+    }
+
+    #[test]
+    fn render_query_bar_shows_scroll_indicator_and_scrolled_content_when_overflowing() {
+        let sql = (1..=10)
+            .map(|i| format!("line_{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut app = App::new(crate::config::ConnectionConfig::default(), false);
+        app.mode = Mode::QueryInput;
+        app.screen = Screen::Actions(ActionState {
+            catalog: "c".into(),
+            schema: "s".into(),
+            table: "t".into(),
+            selected: crate::app::Action::TableView.index(),
+            query_buffer: sql.clone(),
+            query_cursor: 0,
+            results: Some(ResultsState {
+                query_buffer: sql,
+                query_cursor: 0,
+                is_paginated: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let mut term = Terminal::new(TestBackend::new(80, 5)).unwrap();
+        term.draw(|f| render_query_bar(f, Rect::new(0, 0, 80, 5), &app))
+            .unwrap();
+        let row_str = |t: &Terminal<TestBackend>, y: u16| -> String {
+            (0..80)
+                .map(|x| t.backend().buffer().cell((x, y)).unwrap().symbol())
+                .collect()
+        };
+        assert!(row_str(&term, 1).contains("line_01"));
+        assert!(row_str(&term, 3).contains("line_03"));
+        assert!(row_str(&term, 4).contains("↕ 1-3/10"));
+
+        if let Screen::Actions(ref mut s) = app.screen
+            && let Some(ref mut r) = s.results
+        {
+            r.query_editor.scroll_lines(4);
+        }
+        term.draw(|f| render_query_bar(f, Rect::new(0, 0, 80, 5), &app))
+            .unwrap();
+        assert!(row_str(&term, 1).contains("line_05"));
+        assert!(row_str(&term, 3).contains("line_07"));
+        assert!(row_str(&term, 4).contains("↕ 5-7/10"));
     }
 }

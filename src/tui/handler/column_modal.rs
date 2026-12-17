@@ -66,6 +66,12 @@ pub fn open_column_modal(app: &mut App) {
 }
 
 pub fn handle_column_modal_key(app: &mut App, key: KeyEvent) -> Option<Command> {
+    if super::query::is_textbox_copy_key(key, true) {
+        if let Some(text) = app.column_modal.as_ref().map(|m| m.search_query.clone()) {
+            super::query::copy_textbox_to_clipboard(app, &text);
+        }
+        return None;
+    }
     let is_searching = app
         .column_modal
         .as_ref()
@@ -548,5 +554,23 @@ mod tests {
         handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char('a')));
         let m = app.column_modal.as_ref().unwrap();
         assert_eq!(m.selected_columns.len(), 4);
+    }
+
+    #[test]
+    fn test_column_modal_copy_in_search_mode() {
+        let mut app = sample_app_with_results();
+        open_column_modal(&mut app);
+
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char('/')));
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char('s')));
+        handle_column_modal_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), crossterm::event::KeyModifiers::CONTROL),
+        );
+        assert_eq!(app.column_modal.as_ref().unwrap().search_query, "s");
+        assert_eq!(
+            app.copied_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("s")
+        );
     }
 }

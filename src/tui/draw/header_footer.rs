@@ -43,10 +43,12 @@ pub fn footer_hint(app: &App) -> Option<&'static str> {
         }
         Mode::ExportModal => Some(" c:clipboard  e:CSV file  j/k:move  Enter:confirm  Esc:cancel "),
         Mode::SaveViewPrompt => Some(" Type:name  Bksp:del  Enter:save  Esc:cancel "),
-        Mode::Search => Some(" Type:filter/SQL  ^V:paste  ^A:all  Bksp:del  Enter:run/done  Esc:clear "),
+        Mode::Search => {
+            Some(" Type:filter/SQL  ^V:paste  ^A:all  Bksp:del  Enter:run/done  Esc:clear ")
+        }
         Mode::QueryInput => Some(match app.query_vim_mode() {
             crate::app::VimMode::Insert => {
-                " Enter:run  Esc:normal  ←→↑↓:move  Opt/Alt+←→:word  Cmd+←→:ends  Ctrl+A:all  Ctrl+V:paste "
+                " Enter:run  Shift+Enter/^J:newline  Esc:normal  ←→↑↓:move  Opt/Alt+←→:word  Cmd+←→:ends  ^A:all  ^V:paste "
             }
             crate::app::VimMode::Normal => {
                 " Enter:run  i/a/I/A:insert  hjkl/w/b/e/0/$:move  d/c/y+motion  x/D/C  p:paste  u/^R:undo  v:visual  Esc:cancel "
@@ -93,11 +95,11 @@ pub fn footer_hint(app: &App) -> Option<&'static str> {
                             }
                             Some(Action::Partitions) if !app.partition_tree_lines.is_empty() => {
                                 Some(
-                                    " j/k:scroll  g/G:top/btm  q/:query  Esc:menu  Tab:pane  V/v:select  ^E:export  r:refresh  ?:help  Ctrl+C:quit ",
+                                    " j/k:scroll  g/G:top/btm  Esc:menu  Tab:pane  V/v:select  ^E:export  r:refresh  ?:help  Ctrl+C:quit ",
                                 )
                             }
                             Some(Action::Schema) if !app.vertical_schema_cols.is_empty() => Some(
-                                " j/k:scroll  g/G:top/btm  q/:query  Esc:menu  Tab:pane  V/v:select  ^E:export  r:refresh  ?:help  Ctrl+C:quit ",
+                                " j/k:scroll  g/G:top/btm  Esc:menu  Tab:pane  V/v:select  ^E:export  r:refresh  ?:help  Ctrl+C:quit ",
                             ),
                             _ if state.results.is_some() => Some(
                                 " hjkl/←→:cells  S:sort  C:cols  F:filter  u:clear sel  g/G:top/btm  q/:query  Esc:menu  Tab:pane  V/v:select  ^E:export  r:refresh  ?:help  Ctrl+C:quit ",
