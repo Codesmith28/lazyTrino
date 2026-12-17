@@ -31,6 +31,7 @@ pub use list::*;
 
 pub fn go_back(app: &mut App) {
     let logged_in = app.trino_client.is_some();
+    let leaving_actions = matches!(app.screen, Screen::Actions(_));
     if !matches!(app.screen, Screen::Help) {
         app.main_panel_pct = 60;
     }
@@ -129,6 +130,9 @@ pub fn go_back(app: &mut App) {
     };
 
     if let Some(s) = next {
+        if leaving_actions {
+            app.abort_active_queries();
+        }
         app.clear_mouse_selection();
         app.screen = s;
     }
@@ -2318,14 +2322,24 @@ pub mod tests {
             levels_cache: vec![vec!["2026-08-06".to_string()]],
             ..Default::default()
         });
-        // Partitions, with its tree shown in the main viewer
+        for key in ['q', ':'] {
+            let mut app = App::new(config(), false);
+            app.screen = Screen::Actions(drilldown.clone());
+            app.active_panel = ActivePanel::MainViewer;
+            actions_keys(&mut app, KeyEvent::from(KeyCode::Char(key)));
+            assert_eq!(app.mode, Mode::QueryInput, "{key} in drill-down");
+        }
+
+        // Partitions and Schema block blind QueryInput entry
         let mut partitions = drilldown_action_state(vec!["date"]);
-        partitions.selected = 5;
+        partitions.selected = Action::Partitions.index();
+        let mut schema = drilldown_action_state(vec!["date"]);
+        schema.selected = Action::Schema.index();
         let partition_lines = vec!["date=2026-08-06".to_string()];
 
         for (label, state, tree_lines) in [
-            ("drill-down", drilldown, Vec::new()),
             ("partitions tree", partitions, partition_lines),
+            ("schema", schema, Vec::new()),
         ] {
             for key in ['q', ':'] {
                 let mut app = App::new(config(), false);
@@ -2333,7 +2347,7 @@ pub mod tests {
                 app.active_panel = ActivePanel::MainViewer;
                 app.partition_tree_lines = tree_lines.clone();
                 actions_keys(&mut app, KeyEvent::from(KeyCode::Char(key)));
-                assert_eq!(app.mode, Mode::QueryInput, "{key} in {label}");
+                assert_eq!(app.mode, Mode::Normal, "{key} blocked in {label}");
             }
         }
     }

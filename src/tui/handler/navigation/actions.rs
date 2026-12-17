@@ -141,7 +141,8 @@ pub fn trigger_action(app: &mut App, action_idx: usize) -> Option<Command> {
             app.mouse_selection_current = None;
         }
         app.active_panel = ActivePanel::MainViewer;
-        match action {
+        let mut abort_in_flight = false;
+        let cmd = match action {
             Action::Partitions | Action::Schema => {
                 s.results = None;
                 s.drilldown = None;
@@ -149,6 +150,7 @@ pub fn trigger_action(app: &mut App, action_idx: usize) -> Option<Command> {
                 let query = action.build_query(&s.catalog, &s.schema, &s.table);
                 s.query_cursor = query.len();
                 s.query_buffer = query;
+                abort_in_flight = true;
                 None
             }
             Action::AllTableView => {
@@ -244,6 +246,7 @@ pub fn trigger_action(app: &mut App, action_idx: usize) -> Option<Command> {
                 s.drilldown = None;
                 s.custom_sql = None;
                 populate_table_ddl_results(s);
+                abort_in_flight = true;
                 None
             }
             _ => {
@@ -264,7 +267,11 @@ pub fn trigger_action(app: &mut App, action_idx: usize) -> Option<Command> {
                     fresh: action.is_metadata(),
                 })
             }
+        };
+        if abort_in_flight {
+            app.abort_active_queries();
         }
+        cmd
     } else {
         None
     }
@@ -427,7 +434,9 @@ pub fn actions_keys(app: &mut App, key: KeyEvent) -> Option<Command> {
                         }
                         KeyCode::Char('<') | KeyCode::Left => drilldown_go_up(s),
                         KeyCode::Char('q') | KeyCode::Char(':') => {
-                            crate::tui::handler::query::begin_query_input(app);
+                            if crate::tui::handler::query::can_open_query_bar(s) {
+                                crate::tui::handler::query::begin_query_input(app);
+                            }
                             None
                         }
                         KeyCode::Char('y') => {
@@ -803,7 +812,9 @@ pub fn actions_keys(app: &mut App, key: KeyEvent) -> Option<Command> {
                             None
                         }
                         KeyCode::Char('q') | KeyCode::Char(':') => {
-                            crate::tui::handler::query::begin_query_input(app);
+                            if crate::tui::handler::query::can_open_query_bar(s) {
+                                crate::tui::handler::query::begin_query_input(app);
+                            }
                             None
                         }
                         KeyCode::Char('y') => {
