@@ -29,7 +29,7 @@ pub mod help_modal;
 mod mouse;
 mod navigation;
 mod query;
-pub mod query_vim;
+pub mod query_editor;
 pub mod restore;
 pub mod saved_views_modal;
 mod screen_text;
@@ -292,6 +292,20 @@ fn is_native_copy_chord(code: KeyCode, mods: KeyModifiers) -> bool {
     is_c && (mods.contains(KeyModifiers::SUPER)
         || (mods.contains(KeyModifiers::CONTROL)
             && (mods.contains(KeyModifiers::SHIFT) || code == KeyCode::Char('C'))))
+}
+
+pub fn handle_paste_sync(app: &mut App, text: String) -> Option<Command> {
+    match app.mode {
+        Mode::Search => {
+            query::handle_search_paste(app, &text);
+            None
+        }
+        Mode::QueryInput => {
+            query::handle_query_paste(app, &text);
+            None
+        }
+        _ => None,
+    }
 }
 
 pub fn handle_key_sync(app: &mut App, key: KeyEvent) -> Option<Command> {

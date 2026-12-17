@@ -63,7 +63,7 @@ services:
       minio-init:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8080/v1/info | grep -q '\"starting\":false'"]
+      test: ["CMD", "/usr/lib/trino/bin/health-check"]
       interval: 5s
       timeout: 5s
       retries: 20

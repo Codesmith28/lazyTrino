@@ -158,6 +158,64 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     }
 }
 
+/// Counts the number of wrapped lines `wrap_text(text, max_width)` would produce,
+/// without allocating a `Vec<String>` or per-line `String`s.
+pub fn wrap_line_count(text: &str, max_width: usize) -> usize {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+    if max_width == 0 {
+        return 1;
+    }
+    let mut line_count: usize = 0;
+    for raw_line in text.lines() {
+        if raw_line.is_empty() {
+            line_count += 1;
+            continue;
+        }
+        let mut has_words = false;
+        let mut has_current_line = false;
+        let mut current_width = 0;
+        for word in raw_line.split_whitespace() {
+            has_words = true;
+            let word_width = word.width();
+            if word_width > max_width {
+                if has_current_line {
+                    line_count += 1;
+                    has_current_line = false;
+                    current_width = 0;
+                }
+                let mut has_piece = false;
+                let mut piece_width = 0;
+                for ch in word.chars() {
+                    let ch_width = ch.width().unwrap_or(0);
+                    if piece_width + ch_width > max_width && has_piece {
+                        line_count += 1;
+                        piece_width = 0;
+                    }
+                    has_piece = true;
+                    piece_width += ch_width;
+                }
+                if has_piece {
+                    line_count += 1;
+                }
+            } else if !has_current_line {
+                has_current_line = true;
+                current_width = word_width;
+            } else if current_width + 1 + word_width <= max_width {
+                current_width += 1 + word_width;
+            } else {
+                line_count += 1;
+                has_current_line = true;
+                current_width = word_width;
+            }
+        }
+        if !has_words || has_current_line {
+            line_count += 1;
+        }
+    }
+    line_count.max(1)
+}
+
 pub fn is_stats_table(columns: &[String]) -> bool {
     columns.iter().any(|c| {
         c.eq_ignore_ascii_case("distinct_values_count")
@@ -530,11 +588,73 @@ pub fn compute_row_height(
         };
 
         let col_w = col_width_sizes.get(v_idx).copied().unwrap_or(15);
-        let wrapped_lines = wrap_text(display_val, col_w);
-        max_row_height = max_row_height.max(wrapped_lines.len() as u16);
+        let wrapped_count = wrap_line_count(display_val, col_w);
+        max_row_height = max_row_height.max(wrapped_count as u16);
     }
     let sep = if is_summary { 1 } else { 0 };
     max_row_height + sep
+}
+
+/// Precomputed metadata for computing individual row heights on demand in O(1) per row.
+pub struct RowHeightContext<'a> {
+    pub state: &'a ResultsState,
+    pub visible_cols: &'a [(usize, String)],
+    pub col_width_sizes: &'a [usize],
+    pub is_stats: bool,
+    pub data_size_col_idx: Option<usize>,
+    pub stats_total_data_size: Option<f64>,
+    pub row_count_col_idx: Option<usize>,
+    pub stats_total_row_count: Option<String>,
+}
+
+impl<'a> RowHeightContext<'a> {
+    pub fn new(
+        state: &'a ResultsState,
+        visible_cols: &'a [(usize, String)],
+        col_width_sizes: &'a [usize],
+    ) -> Self {
+        let is_stats = is_stats_table(&state.columns);
+        let (stats_total_row_count, stats_total_data_size) = if is_stats {
+            compute_stats_aggregates(&state.columns, &state.rows)
+        } else {
+            (None, None)
+        };
+        let data_size_col_idx = state
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case("data_size"));
+        let row_count_col_idx = state
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case("row_count"));
+        Self {
+            state,
+            visible_cols,
+            col_width_sizes,
+            is_stats,
+            data_size_col_idx,
+            stats_total_data_size,
+            row_count_col_idx,
+            stats_total_row_count,
+        }
+    }
+
+    pub fn height_of(&self, row_idx: usize) -> u16 {
+        let Some(row) = self.state.rows.get(row_idx) else {
+            return 1;
+        };
+        let is_summary = self.is_stats && is_stats_summary_row(&self.state.columns, row);
+        compute_row_height(
+            row,
+            self.visible_cols,
+            self.col_width_sizes,
+            is_summary,
+            self.data_size_col_idx,
+            self.stats_total_data_size,
+            self.row_count_col_idx,
+            self.stats_total_row_count.as_ref(),
+        )
+    }
 }
 
 pub fn calculate_effective_scroll_v(
@@ -542,8 +662,8 @@ pub fn calculate_effective_scroll_v(
     sel_row: usize,
     last_sel_row: usize,
     viewport_lines: usize,
-    row_visual_heights: &[u16],
     total_rows: usize,
+    mut row_height: impl FnMut(usize) -> u16,
 ) -> usize {
     if total_rows == 0 {
         return 0;
@@ -554,9 +674,10 @@ pub fn calculate_effective_scroll_v(
     // Count how many rows fit starting at current_scroll_v
     let mut used_lines: usize = 0;
     let mut visible_count: usize = 0;
-    for &h in &row_visual_heights[current_scroll_v..] {
-        if used_lines + h as usize <= viewport_lines || visible_count == 0 {
-            used_lines += h as usize;
+    for r in current_scroll_v..total_rows {
+        let h = row_height(r) as usize;
+        if used_lines + h <= viewport_lines || visible_count == 0 {
+            used_lines += h;
             visible_count += 1;
         } else {
             break;
@@ -569,15 +690,27 @@ pub fn calculate_effective_scroll_v(
     if sel_row > last_sel_row {
         // Cursor moved down: advance scroll_v if needed so sel_row has bottom margin
         let target_bottom = (sel_row + v_margin).min(total_rows - 1);
-        while scroll_v < sel_row {
-            let lines_needed: usize = row_visual_heights[scroll_v..=target_bottom]
-                .iter()
-                .map(|&h| h as usize)
-                .sum();
-            if lines_needed <= viewport_lines {
-                break;
+        if scroll_v < sel_row {
+            let mut sum: usize = 0;
+            for r in (sel_row + 1)..=target_bottom {
+                sum += row_height(r) as usize;
             }
-            scroll_v += 1;
+            sum += row_height(sel_row) as usize;
+            if sum > viewport_lines {
+                scroll_v = sel_row;
+            } else {
+                let mut best = sel_row;
+                for r in (scroll_v..sel_row).rev() {
+                    let h = row_height(r) as usize;
+                    if sum + h <= viewport_lines {
+                        sum += h;
+                        best = r;
+                    } else {
+                        break;
+                    }
+                }
+                scroll_v = best;
+            }
         }
     } else if sel_row < last_sel_row {
         // Cursor moved up: retreat scroll_v if needed so sel_row has top margin
@@ -592,22 +725,30 @@ pub fn calculate_effective_scroll_v(
 
     // Ensure sel_row is always within the viewport:
     // If lines from scroll_v to sel_row exceed viewport_lines, advance scroll_v.
-    while scroll_v < sel_row {
-        let lines_to_sel: usize = row_visual_heights[scroll_v..=sel_row]
-            .iter()
-            .map(|&h| h as usize)
-            .sum();
-        if lines_to_sel <= viewport_lines {
-            break;
+    if scroll_v < sel_row {
+        let mut sum: usize = row_height(sel_row) as usize;
+        if sum > viewport_lines {
+            scroll_v = sel_row;
+        } else {
+            let mut best = sel_row;
+            for r in (scroll_v..sel_row).rev() {
+                let h = row_height(r) as usize;
+                if sum + h <= viewport_lines {
+                    sum += h;
+                    best = r;
+                } else {
+                    break;
+                }
+            }
+            scroll_v = best;
         }
-        scroll_v += 1;
     }
 
     // Compute max_scroll_v from bottom up so viewport is filled if scrolled to the end
     let mut max_scroll_v = total_rows.saturating_sub(1);
     let mut lines_from_bottom = 0;
     for r in (0..total_rows).rev() {
-        let h = row_visual_heights[r] as usize;
+        let h = row_height(r) as usize;
         if lines_from_bottom + h <= viewport_lines || r == total_rows - 1 {
             lines_from_bottom += h;
             max_scroll_v = r;
@@ -668,38 +809,7 @@ pub fn hit_test_cell(
         return Some((state.selected_row.min(state.rows.len() - 1), clicked_col));
     }
 
-    let is_stats = is_stats_table(&state.columns);
-    let (stats_total_row_count, stats_total_data_size) = if is_stats {
-        compute_stats_aggregates(&state.columns, &state.rows)
-    } else {
-        (None, None)
-    };
-    let data_size_col_idx = state
-        .columns
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case("data_size"));
-    let row_count_col_idx = state
-        .columns
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case("row_count"));
-
-    let row_visual_heights: Vec<u16> = state
-        .rows
-        .iter()
-        .map(|row| {
-            let is_summary = is_stats && is_stats_summary_row(&state.columns, row);
-            compute_row_height(
-                row,
-                &visible_cols,
-                &col_width_sizes,
-                is_summary,
-                data_size_col_idx,
-                stats_total_data_size,
-                row_count_col_idx,
-                stats_total_row_count.as_ref(),
-            )
-        })
-        .collect();
+    let height_ctx = RowHeightContext::new(state, &visible_cols, &col_width_sizes);
 
     let has_h_scrollbar = state.visible_columns().len() > 1;
     if has_h_scrollbar && mouse_row >= inner.y + inner.height.saturating_sub(1) {
@@ -715,14 +825,14 @@ pub fn hit_test_cell(
         state.selected_row,
         state.last_selected_row.get(),
         viewport_lines,
-        &row_visual_heights,
         state.rows.len(),
+        |r| height_ctx.height_of(r),
     );
 
     let mut cur_y = inner.y + 2;
     let mut clicked_row = None;
-    for (row_idx, _) in state.rows.iter().enumerate().skip(effective_scroll_v) {
-        let h = row_visual_heights.get(row_idx).copied().unwrap_or(1);
+    for row_idx in effective_scroll_v..state.rows.len() {
+        let h = height_ctx.height_of(row_idx);
         if mouse_row >= cur_y && mouse_row < cur_y + h {
             clicked_row = Some(row_idx);
             break;
@@ -928,39 +1038,11 @@ pub fn render(
         .map(|&w| Constraint::Length(w as u16))
         .collect();
 
-    let is_stats = is_stats_table(&state.columns);
-    let (stats_total_row_count, stats_total_data_size) = if is_stats {
-        compute_stats_aggregates(&state.columns, &state.rows)
-    } else {
-        (None, None)
-    };
-
-    let data_size_col_idx = state
-        .columns
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case("data_size"));
-    let row_count_col_idx = state
-        .columns
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case("row_count"));
-
-    let row_visual_heights: Vec<u16> = state
-        .rows
-        .iter()
-        .map(|row| {
-            let is_summary = is_stats && is_stats_summary_row(&state.columns, row);
-            compute_row_height(
-                row,
-                &visible_cols,
-                &col_width_sizes,
-                is_summary,
-                data_size_col_idx,
-                stats_total_data_size,
-                row_count_col_idx,
-                stats_total_row_count.as_ref(),
-            )
-        })
-        .collect();
+    let height_ctx = RowHeightContext::new(state, &visible_cols, &col_width_sizes);
+    let is_stats = height_ctx.is_stats;
+    let data_size_col_idx = height_ctx.data_size_col_idx;
+    let stats_total_data_size = height_ctx.stats_total_data_size;
+    let row_count_col_idx = height_ctx.row_count_col_idx;
 
     let has_h_scrollbar = state.columns.len() > 1;
     let table_reserved_rows = if has_h_scrollbar { 3 } else { 2 };
@@ -973,14 +1055,16 @@ pub fn render(
         state.selected_row,
         state.last_selected_row.get(),
         viewport_lines,
-        &row_visual_heights,
         state.rows.len(),
+        |r| height_ctx.height_of(r),
     );
     // A row taller than the viewport is read by scrolling inside it, so it
     // must start at the top of the view.
-    let sel_row_height = row_visual_heights
-        .get(state.selected_row)
-        .map_or(0, |h| *h as usize);
+    let sel_row_height = if state.selected_row < state.rows.len() {
+        height_ctx.height_of(state.selected_row) as usize
+    } else {
+        0
+    };
     let effective_scroll_v = if sel_row_height > viewport_lines {
         state.selected_row
     } else {
@@ -1081,7 +1165,7 @@ pub fn render(
                         "—"
                     }
                 } else if !is_summary && Some(*col_idx) == row_count_col_idx && is_raw_empty {
-                    if let Some(ref total_rows) = stats_total_row_count {
+                    if let Some(ref total_rows) = height_ctx.stats_total_row_count {
                         total_rows.as_str()
                     } else {
                         "—"
@@ -1368,7 +1452,6 @@ mod tests {
             is_fetching_next_page: false,
             has_more_rows: false,
             invalid_query_error: None,
-            selection_anchor: None,
             filters: vec![("date".to_string(), "2026-08-06".to_string())],
             total_count: Some(45120),
             total_count_loading: false,
@@ -2732,6 +2815,93 @@ mod tests {
             state.sort,
             Some(("status".to_string(), crate::app::SortDirection::Desc)),
             "toggle_sort must snap to visible column and sort it"
+        );
+    }
+
+    #[test]
+    fn wrap_line_count_matches_wrap_text_exactly() {
+        let samples = [
+            "",
+            " ",
+            "   ",
+            "\n",
+            "\n\n",
+            "a\n",
+            "\na",
+            "hello",
+            "hello world foo bar baz",
+            "supercalifragilisticexpialidocious",
+            "café café",
+            "世界世界",
+            "a 世界",
+            "日本語のテキストを折り返すテスト",
+            "line1\nline2   \n\nline4 with many words that wrap",
+            "emoji 👍🏽 test 👍🏽👍🏽👍🏽",
+            "zero\u{200B}width",
+        ];
+        for text in samples {
+            for width in [0, 1, 2, 3, 4, 5, 8, 15, 80] {
+                let expected = wrap_text(text, width).len().max(1);
+                let actual = wrap_line_count(text, width);
+                assert_eq!(
+                    actual, expected,
+                    "wrap_line_count mismatch for text={text:?}, width={width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn render_and_hit_test_100k_rows_is_o_viewport() {
+        let mut state = ResultsState {
+            columns: vec!["id".to_string(), "name".to_string(), "payload".to_string()],
+            rows: (0..100_000)
+                .map(|i| {
+                    vec![
+                        i.to_string(),
+                        format!("row_{i}"),
+                        "a moderately long value that wraps across multiple lines in narrow columns"
+                            .to_string(),
+                    ]
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        let app = crate::app::App::new(crate::config::ConnectionConfig::default(), false);
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let area = Rect::new(0, 0, 80, 24);
+        let inner = Rect::new(1, 1, 78, 22);
+
+        let start = std::time::Instant::now();
+        // Top of 100k table
+        terminal
+            .draw(|f| render(f, area, &state, "".to_string(), true, &app))
+            .unwrap();
+        assert_eq!(hit_test_cell(&state, inner, 2, 3), Some((0, 0)));
+
+        // Jump straight to the bottom (row 99_999)
+        state.selected_row = 99_999;
+        terminal
+            .draw(|f| render(f, area, &state, "".to_string(), true, &app))
+            .unwrap();
+        assert!(state.scroll_v.get() >= 99_900);
+        let hit_bottom = hit_test_cell(&state, inner, 2, inner.y + 2);
+        assert_eq!(hit_bottom, Some((state.scroll_v.get(), 0)));
+
+        // Jump back up to middle
+        state.selected_row = 50_000;
+        terminal
+            .draw(|f| render(f, area, &state, "".to_string(), true, &app))
+            .unwrap();
+        let hit_mid = hit_test_cell(&state, inner, 2, inner.y + 2);
+        assert_eq!(hit_mid, Some((state.scroll_v.get(), 0)));
+
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "100k-row render + hit_test took too long: {elapsed:?}"
         );
     }
 }

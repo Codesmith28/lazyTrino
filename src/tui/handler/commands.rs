@@ -223,6 +223,35 @@ fn auto_split_scope_notice(pred: &str) -> String {
     format!("Scoped to {pred} (older partitions failed split generation)")
 }
 
+fn supports_sql_limit(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(after_line) = rest.strip_prefix("--") {
+            match after_line.find('\n') {
+                Some(idx) => rest = after_line[idx + 1..].trim_start(),
+                None => return false,
+            }
+        } else if let Some(after_block) = rest.strip_prefix("/*") {
+            match after_block.find("*/") {
+                Some(idx) => rest = after_block[idx + 2..].trim_start(),
+                None => return false,
+            }
+        } else if let Some(after_paren) = rest.strip_prefix('(') {
+            rest = after_paren.trim_start();
+        } else {
+            break;
+        }
+    }
+    let kw_end = rest
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(rest.len());
+    let kw = &rest[..kw_end];
+    kw.eq_ignore_ascii_case("SELECT")
+        || kw.eq_ignore_ascii_case("WITH")
+        || kw.eq_ignore_ascii_case("VALUES")
+        || kw.eq_ignore_ascii_case("TABLE")
+}
+
 fn build_split_recovery_context(
     app: &App,
     catalog: &str,
@@ -256,11 +285,13 @@ fn spawn_partition_count_task(
     filters: Vec<(String, String)>,
     recovery_ctx: SplitRecoveryContext,
 ) {
+    app.abort_partition_count();
     let count_query =
         queries::filtered_count(&catalog, &schema, &table, &filters, &recovery_ctx.types);
     let count_log_id = app.add_query_log(count_query.clone());
+    app.active_partition_count_log_id = Some(count_log_id);
     let tx = tx.clone();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let recovered =
             execute_with_split_recovery(&client, &count_query, false, &recovery_ctx).await;
         let _ = tx.send(AsyncResult::FetchPartitionCount {
@@ -272,6 +303,7 @@ fn spawn_partition_count_task(
             result: recovered.result,
         });
     });
+    app.active_partition_count_abort = Some(handle.abort_handle());
 }
 
 /// Adds the query to the Executed Queries log, flagged when the client will
@@ -300,6 +332,7 @@ pub fn dispatch_command(
             user,
             password,
         } => {
+            app.abort_active_queries();
             let sql = queries::show_catalogs();
             let log_id = app.add_query_log(sql);
             app.loading = true;
@@ -505,11 +538,15 @@ pub fn dispatch_command(
                 let safe = app.safe_columns_for_table(&catalog, &schema, &table);
                 queries::star_to_columns(&query, &catalog, &schema, &table, &safe).unwrap_or(query)
             };
+            app.abort_active_queries();
             let log_id = if fresh {
                 app.add_query_log(query.clone())
             } else {
                 log_query(app, query.clone())
             };
+            if app.trino_client.is_some() {
+                app.active_query_log_id = Some(log_id);
+            }
             app.loading = true;
             // The query bar must always mirror exactly what's being
             // executed — whether the user typed it manually or a menu
@@ -551,39 +588,46 @@ pub fn dispatch_command(
                 _ => Default::default(),
             };
 
-            let res_state = ResultsState {
-                col_distinct_values: kept_distinct,
-                col_values_full: kept_full,
-                col_values_truncated: kept_truncated,
-                query_buffer: query_buffer.clone(),
-                query_cursor,
-                columns: Vec::new(),
-                rows: vec![vec!["Loading...".to_string()]],
-                scroll_v: std::cell::Cell::new(0),
-                scroll_h: std::cell::Cell::new(0),
-                loading: true,
-                error: None,
-                is_paginated,
-                catalog: catalog.clone(),
-                schema: schema.clone(),
-                table: table.clone(),
-                offset: 0,
-                page_size: 100,
-                is_fetching_next_page: false,
-                has_more_rows: true,
-                invalid_query_error: None,
-                selection_anchor: None,
-                filters: filters.clone(),
-                total_count: cached_total,
-                total_count_loading: is_paginated && cached_total.is_none(),
-                table_count: cached_table_count,
-                ..Default::default()
-            };
+            let make_results =
+                |query_editor: Option<crate::tui::handler::query_editor::QueryEditor>| {
+                    let res = ResultsState {
+                        query_editor: query_editor.unwrap_or_default(),
+                        col_distinct_values: kept_distinct,
+                        col_values_full: kept_full,
+                        col_values_truncated: kept_truncated,
+                        query_buffer: query_buffer.clone(),
+                        query_cursor,
+                        columns: Vec::new(),
+                        rows: vec![vec!["Loading...".to_string()]],
+                        scroll_v: std::cell::Cell::new(0),
+                        scroll_h: std::cell::Cell::new(0),
+                        loading: true,
+                        error: None,
+                        is_paginated,
+                        catalog: catalog.clone(),
+                        schema: schema.clone(),
+                        table: table.clone(),
+                        offset: 0,
+                        page_size: 100,
+                        is_fetching_next_page: false,
+                        has_more_rows: is_paginated,
+                        invalid_query_error: None,
+                        filters: filters.clone(),
+                        total_count: cached_total,
+                        total_count_loading: is_paginated && cached_total.is_none(),
+                        table_count: cached_table_count,
+                        ..Default::default()
+                    };
+                    res.query_editor
+                        .sync_from_buffer(&res.query_buffer, res.query_cursor);
+                    res
+                };
 
             if let Screen::Actions(ref mut a) = app.screen {
                 a.query_buffer = query_buffer.clone();
                 a.query_cursor = query_cursor;
-                a.results = Some(res_state);
+                let existing_editor = a.results.take().map(|r| r.query_editor);
+                a.results = Some(make_results(existing_editor));
             } else {
                 app.prev_screen = Some(Box::new(app.screen.clone()));
                 app.clear_mouse_selection();
@@ -594,7 +638,7 @@ pub fn dispatch_command(
                     selected: 0,
                     query_buffer: query_buffer.clone(),
                     query_cursor,
-                    results: Some(res_state),
+                    results: Some(make_results(None)),
                     ..Default::default()
                 });
             }
@@ -614,7 +658,7 @@ pub fn dispatch_command(
                 let sch = schema.clone();
                 let tbl = table.clone();
                 let filts = filters.clone();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     let recovered =
                         execute_with_split_recovery(&client_page, &query, !fresh, &page_ctx).await;
                     let query_cursor = recovered.executed_query.len();
@@ -631,6 +675,7 @@ pub fn dispatch_command(
                         result: recovered.result,
                     });
                 });
+                app.active_query_abort = Some(handle.abort_handle());
 
                 if is_paginated && cached_total.is_none() {
                     spawn_partition_count_task(
@@ -647,8 +692,12 @@ pub fn dispatch_command(
             limit,
             filters,
         } => {
+            app.abort_next_page();
             let query = next_page_query(app, &catalog, &schema, &table, offset, limit, &filters);
             let log_id = log_query(app, query.clone());
+            if app.trino_client.is_some() {
+                app.active_next_page_log_id = Some(log_id);
+            }
             if let Screen::Actions(ref mut action_state) = app.screen
                 && let Some(state) = action_state.results.as_mut()
             {
@@ -674,7 +723,7 @@ pub fn dispatch_command(
                 let catalog = catalog.clone();
                 let schema = schema.clone();
                 let table = table.clone();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     let res = client.execute(&query).await;
                     let _ = tx.send(AsyncResult::FetchNextPage {
                         log_id,
@@ -686,6 +735,7 @@ pub fn dispatch_command(
                         result: res,
                     });
                 });
+                app.active_next_page_abort = Some(handle.abort_handle());
             }
         }
         Command::FetchPartitionLevel {
@@ -695,6 +745,7 @@ pub fn dispatch_command(
             filters,
             column,
         } => {
+            app.abort_active_queries();
             let types = table_column_types(app, &catalog, &schema, &table);
             let query = queries::distinct_partition_values(
                 &catalog,
@@ -1127,10 +1178,11 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                 && action_state.table == table
             {
                 let table_view_idx = Action::TableView.index();
-                let should_run_table_view = action_state.pending_action == Some(table_view_idx)
-                    || (action_state.selected == table_view_idx
-                        && action_state.results.is_none()
-                        && action_state.drilldown.is_none());
+                let should_run_table_view = action_state.custom_sql.is_none()
+                    && (action_state.pending_action == Some(table_view_idx)
+                        || (action_state.selected == table_view_idx
+                            && action_state.results.is_none()
+                            && action_state.drilldown.is_none()));
 
                 if should_run_table_view {
                     action_state.pending_action = None;
@@ -1185,10 +1237,12 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                             column: first_col,
                         });
                     }
-                } else if matches!(
-                    ACTIONS.get(action_state.selected).map(|(_, _, a)| a),
-                    Some(Action::TableDDL)
-                ) && action_state.results.is_none()
+                } else if action_state.custom_sql.is_none()
+                    && matches!(
+                        ACTIONS.get(action_state.selected).map(|(_, _, a)| a),
+                        Some(Action::TableDDL)
+                    )
+                    && action_state.results.is_none()
                 {
                     action_state.pending_action = None;
                     super::navigation::populate_table_ddl_results(action_state);
@@ -1237,7 +1291,8 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                 // All Table View waits for the column list so schema-aware
                 // flattening and any Parquet-drift fallback have column metadata
                 // ready before the first page runs.
-                if action_state.selected == Action::AllTableView.index()
+                if action_state.custom_sql.is_none()
+                    && action_state.selected == Action::AllTableView.index()
                     && action_state.results.is_none()
                 {
                     let query = Action::AllTableView.build_query(&catalog, &schema, &table);
@@ -1257,8 +1312,8 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
         }
         AsyncResult::ExecuteQuery {
             log_id,
-            query_buffer,
-            query_cursor,
+            mut query_buffer,
+            mut query_cursor,
             catalog,
             schema,
             table,
@@ -1267,6 +1322,15 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
             auto_split_scope,
             result,
         } => {
+            if log_id < app.min_valid_log_id
+                || app
+                    .active_query_log_id
+                    .is_some_and(|active_id| active_id != log_id)
+            {
+                return None;
+            }
+            app.active_query_abort = None;
+            app.active_query_log_id = None;
             app.loading = false;
             let target = (catalog.clone(), schema.clone(), table.clone());
             let mut applied_to_table = false;
@@ -1298,6 +1362,27 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                     }
                     if let Some(msg) = scoped_notice {
                         app.set_notice(NoticeKind::Success, msg);
+                    }
+                    let truncated_to_cap =
+                        results.data.len() >= crate::trino::client::MAX_RESULT_ROWS;
+                    if truncated_to_cap {
+                        if supports_sql_limit(&query_buffer) {
+                            query_buffer = queries::update_query_limit(
+                                &query_buffer,
+                                crate::trino::client::MAX_RESULT_ROWS,
+                            );
+                            query_cursor = query_buffer.len();
+                            app.update_query_log_sql(log_id, query_buffer.clone());
+                        }
+                        app.set_notice(
+                            NoticeKind::Error,
+                            format!(
+                                "Result truncated at {limit} rows — query updated to LIMIT {limit} (adjust LIMIT or filter to narrow results)",
+                                limit = crate::app::format_count(
+                                    crate::trino::client::MAX_RESULT_ROWS
+                                ),
+                            ),
+                        );
                     }
                     let rows = results.data;
                     let has_more = if is_paginated {
@@ -1362,15 +1447,9 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                                 .cloned()
                                 .collect()
                         });
-                    let unfilt = existing_results
-                        .and_then(|r| r.unfiltered_rows.clone())
-                        .or_else(|| {
-                            if col_filts.is_empty() {
-                                Some(rows.clone())
-                            } else {
-                                None
-                            }
-                        });
+                    // Populated lazily in `filter_modal` only when a column filter is applied,
+                    // avoiding a deep clone of up to 50k rows on every query completion.
+                    let unfilt = None;
 
                     let mut res_state = ResultsState {
                         query_buffer,
@@ -1392,7 +1471,6 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                         is_fetching_next_page: false,
                         has_more_rows: has_more,
                         invalid_query_error: None,
-                        selection_anchor: None,
                         filters: filters.clone(),
                         total_count: cached_total,
                         total_count_loading: total_loading,
@@ -1406,6 +1484,9 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                         hidden_columns: hidden_cols,
                         ..Default::default()
                     };
+                    res_state
+                        .query_editor
+                        .sync_from_buffer(&res_state.query_buffer, res_state.query_cursor);
 
                     // Keep the grid's sort across re-runs of the same view
                     // (filters, hidden columns, custom SQL), like its filters.
@@ -1436,6 +1517,9 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                             }
                             a.query_buffer = res.query_buffer.clone();
                             a.query_cursor = res.query_cursor;
+                            if truncated_to_cap && a.custom_sql.is_some() {
+                                a.custom_sql = Some(res.query_buffer.clone());
+                            }
                             a.results = Some(res);
                             applied_to_table = true;
                         }
@@ -1545,13 +1629,15 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                         is_fetching_next_page: false,
                         has_more_rows: false,
                         invalid_query_error: None,
-                        selection_anchor: None,
                         filters,
                         total_count: None,
                         total_count_loading: false,
                         table_count: None,
                         ..Default::default()
                     };
+                    res_state
+                        .query_editor
+                        .sync_from_buffer(&res_state.query_buffer, res_state.query_cursor);
 
                     let cur_selected = if let Screen::Actions(ref a) = app.screen {
                         a.selected
@@ -1601,70 +1687,85 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
             offset,
             limit,
             result,
-        } => match result {
-            Ok(results) => {
-                app.complete_query_log_success(log_id, results.duration_ms, results.data.len());
-                let new_rows = results.data;
-                let fetched_count = new_rows.len();
-                if let Screen::Actions(ref mut action_state) = app.screen
-                    && action_state.catalog == catalog
-                    && action_state.schema == schema
-                    && action_state.table == table
-                    && let Some(state) = action_state.results.as_mut()
-                {
-                    state.extend_rows_with_flattening(new_rows);
-                    if state.sort.is_some() {
-                        state.apply_sort(&app.vertical_schema_cols);
+        } => {
+            if log_id < app.min_valid_log_id
+                || app
+                    .active_next_page_log_id
+                    .is_some_and(|active_id| active_id != log_id)
+            {
+                return None;
+            }
+            app.active_next_page_abort = None;
+            app.active_next_page_log_id = None;
+            match result {
+                Ok(results) => {
+                    app.complete_query_log_success(log_id, results.duration_ms, results.data.len());
+                    let new_rows = results.data;
+                    let fetched_count = new_rows.len();
+                    if let Screen::Actions(ref mut action_state) = app.screen
+                        && action_state.catalog == catalog
+                        && action_state.schema == schema
+                        && action_state.table == table
+                        && let Some(state) = action_state.results.as_mut()
+                    {
+                        state.extend_rows_with_flattening(new_rows);
+                        if state.sort.is_some() {
+                            state.apply_sort(&app.vertical_schema_cols);
+                        }
+                        state.offset = offset;
+                        state.is_fetching_next_page = false;
+                        if fetched_count < limit {
+                            state.has_more_rows = false;
+                        }
+                        let actual_limit = state.rows.len();
+                        let updated =
+                            queries::update_query_limit(&state.query_buffer, actual_limit);
+                        let prev_len = state.query_buffer.len();
+                        if state.query_cursor == prev_len {
+                            state.query_cursor = updated.len();
+                        } else {
+                            state.query_cursor = state.query_cursor.min(updated.len());
+                        }
+                        state.query_buffer = updated.clone();
+                        action_state.query_buffer = updated;
+                        action_state.query_cursor = state.query_cursor;
+                        if let Some(ref base) = state.base_query {
+                            state.base_query =
+                                Some(queries::update_query_limit(base, actual_limit));
+                        }
                     }
-                    state.offset = offset;
-                    state.is_fetching_next_page = false;
-                    if fetched_count < limit {
+                }
+                Err(e) => {
+                    error!(error = %e, "Fetch next page failed");
+                    app.complete_query_log_error(log_id, e.to_string());
+                    if let Screen::Actions(ref mut action_state) = app.screen
+                        && action_state.catalog == catalog
+                        && action_state.schema == schema
+                        && action_state.table == table
+                        && let Some(state) = action_state.results.as_mut()
+                    {
+                        state.is_fetching_next_page = false;
                         state.has_more_rows = false;
-                    }
-                    let actual_limit = state.rows.len();
-                    let updated = queries::update_query_limit(&state.query_buffer, actual_limit);
-                    let prev_len = state.query_buffer.len();
-                    if state.query_cursor == prev_len {
-                        state.query_cursor = updated.len();
-                    } else {
-                        state.query_cursor = state.query_cursor.min(updated.len());
-                    }
-                    state.query_buffer = updated.clone();
-                    action_state.query_buffer = updated;
-                    action_state.query_cursor = state.query_cursor;
-                    if let Some(ref base) = state.base_query {
-                        state.base_query = Some(queries::update_query_limit(base, actual_limit));
-                    }
-                }
-            }
-            Err(e) => {
-                error!(error = %e, "Fetch next page failed");
-                app.complete_query_log_error(log_id, e.to_string());
-                if let Screen::Actions(ref mut action_state) = app.screen
-                    && action_state.catalog == catalog
-                    && action_state.schema == schema
-                    && action_state.table == table
-                    && let Some(state) = action_state.results.as_mut()
-                {
-                    state.is_fetching_next_page = false;
-                    state.has_more_rows = false;
-                    let actual_limit = state.rows.len();
-                    let updated = queries::update_query_limit(&state.query_buffer, actual_limit);
-                    let prev_len = state.query_buffer.len();
-                    if state.query_cursor == prev_len {
-                        state.query_cursor = updated.len();
-                    } else {
-                        state.query_cursor = state.query_cursor.min(updated.len());
-                    }
-                    state.query_buffer = updated.clone();
-                    action_state.query_buffer = updated;
-                    action_state.query_cursor = state.query_cursor;
-                    if let Some(ref base) = state.base_query {
-                        state.base_query = Some(queries::update_query_limit(base, actual_limit));
+                        let actual_limit = state.rows.len();
+                        let updated =
+                            queries::update_query_limit(&state.query_buffer, actual_limit);
+                        let prev_len = state.query_buffer.len();
+                        if state.query_cursor == prev_len {
+                            state.query_cursor = updated.len();
+                        } else {
+                            state.query_cursor = state.query_cursor.min(updated.len());
+                        }
+                        state.query_buffer = updated.clone();
+                        action_state.query_buffer = updated;
+                        action_state.query_cursor = state.query_cursor;
+                        if let Some(ref base) = state.base_query {
+                            state.base_query =
+                                Some(queries::update_query_limit(base, actual_limit));
+                        }
                     }
                 }
             }
-        },
+        }
         AsyncResult::FetchPartitionLevel {
             log_id,
             catalog,
@@ -1843,67 +1944,78 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
             table,
             filters,
             result,
-        } => match result {
-            Ok(results) => {
-                app.complete_query_log_success(log_id, results.duration_ms, 1);
-                let count_opt = results
-                    .data
-                    .first()
-                    .and_then(|r| r.first())
-                    .and_then(|s| s.trim().parse::<usize>().ok());
+        } => {
+            if log_id < app.min_valid_log_id
+                || app
+                    .active_partition_count_log_id
+                    .is_some_and(|active_id| active_id != log_id)
+            {
+                return None;
+            }
+            app.active_partition_count_abort = None;
+            app.active_partition_count_log_id = None;
+            match result {
+                Ok(results) => {
+                    app.complete_query_log_success(log_id, results.duration_ms, 1);
+                    let count_opt = results
+                        .data
+                        .first()
+                        .and_then(|r| r.first())
+                        .and_then(|s| s.trim().parse::<usize>().ok());
 
-                if let Screen::Actions(ref mut action_state) = app.screen
-                    && action_state.catalog == catalog
-                    && action_state.schema == schema
-                    && action_state.table == table
-                {
-                    if let Some(drilldown) = action_state.drilldown.as_mut() {
-                        if let Some(count) = count_opt {
-                            drilldown.counts_cache.insert(filters.clone(), count);
-                            if filters.is_empty() {
-                                drilldown.table_count = Some(count);
-                                drilldown.table_count_loading = false;
+                    if let Screen::Actions(ref mut action_state) = app.screen
+                        && action_state.catalog == catalog
+                        && action_state.schema == schema
+                        && action_state.table == table
+                    {
+                        if let Some(drilldown) = action_state.drilldown.as_mut() {
+                            if let Some(count) = count_opt {
+                                drilldown.counts_cache.insert(filters.clone(), count);
+                                if filters.is_empty() {
+                                    drilldown.table_count = Some(count);
+                                    drilldown.table_count_loading = false;
+                                }
+                            }
+                            if drilldown.path == filters {
+                                drilldown.current_count_loading = false;
                             }
                         }
-                        if drilldown.path == filters {
-                            drilldown.current_count_loading = false;
+                        if let Some(res) = action_state.results.as_mut() {
+                            if res.filters == filters {
+                                res.total_count = count_opt;
+                                res.total_count_loading = false;
+                            }
+                            if filters.is_empty() && count_opt.is_some() {
+                                res.table_count = count_opt;
+                            }
                         }
                     }
-                    if let Some(res) = action_state.results.as_mut() {
-                        if res.filters == filters {
-                            res.total_count = count_opt;
+                }
+                Err(e) => {
+                    error!(error = %e, "Fetch partition count failed");
+                    app.complete_query_log_error(log_id, e.to_string());
+                    if let Screen::Actions(ref mut action_state) = app.screen
+                        && action_state.catalog == catalog
+                        && action_state.schema == schema
+                        && action_state.table == table
+                    {
+                        if let Some(drilldown) = action_state.drilldown.as_mut() {
+                            if filters.is_empty() {
+                                drilldown.table_count_loading = false;
+                            }
+                            if drilldown.path == filters {
+                                drilldown.current_count_loading = false;
+                            }
+                        }
+                        if let Some(res) = action_state.results.as_mut()
+                            && res.filters == filters
+                        {
                             res.total_count_loading = false;
                         }
-                        if filters.is_empty() && count_opt.is_some() {
-                            res.table_count = count_opt;
-                        }
                     }
                 }
             }
-            Err(e) => {
-                error!(error = %e, "Fetch partition count failed");
-                app.complete_query_log_error(log_id, e.to_string());
-                if let Screen::Actions(ref mut action_state) = app.screen
-                    && action_state.catalog == catalog
-                    && action_state.schema == schema
-                    && action_state.table == table
-                {
-                    if let Some(drilldown) = action_state.drilldown.as_mut() {
-                        if filters.is_empty() {
-                            drilldown.table_count_loading = false;
-                        }
-                        if drilldown.path == filters {
-                            drilldown.current_count_loading = false;
-                        }
-                    }
-                    if let Some(res) = action_state.results.as_mut()
-                        && res.filters == filters
-                    {
-                        res.total_count_loading = false;
-                    }
-                }
-            }
-        },
+        }
     }
     None
 }
@@ -2316,7 +2428,6 @@ mod tests {
                 is_fetching_next_page: false,
                 has_more_rows: false,
                 invalid_query_error: None,
-                selection_anchor: None,
                 filters: vec![("date".to_string(), "2026-08-06".to_string())],
                 total_count: None,
                 total_count_loading: true,
@@ -3007,5 +3118,263 @@ mod tests {
             recovered.auto_split_scope.as_deref(),
             Some("\"date\" >= '2026-11-28'")
         );
+    }
+
+    #[tokio::test]
+    async fn dispatching_new_execute_query_aborts_previous_tasks_and_ignores_stale_results() {
+        let mut app = App::new(sample_config(), false);
+        app.trino_client = Some(TrinoClient::new("http://127.0.0.1:1", "user").unwrap());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Dispatch first paginated query (spawns ExecuteQuery + partition count tasks).
+        dispatch_command(
+            &mut app,
+            Command::ExecuteQuery {
+                query: "SELECT * FROM c.s.t OFFSET 0 LIMIT 100".to_string(),
+                is_paginated: true,
+                catalog: "c".to_string(),
+                schema: "s".to_string(),
+                table: "t".to_string(),
+                filters: Vec::new(),
+                fresh: false,
+            },
+            &tx,
+        );
+        let first_log_id = app.active_query_log_id.unwrap();
+        let first_abort = app.active_query_abort.as_ref().unwrap().clone();
+        let first_count_abort = app.active_partition_count_abort.as_ref().unwrap().clone();
+        assert!(!first_abort.is_finished());
+        assert!(!first_count_abort.is_finished());
+
+        // Dispatch a second ExecuteQuery; the first query and count tasks must be aborted.
+        dispatch_command(
+            &mut app,
+            Command::ExecuteQuery {
+                query: "SELECT 1".to_string(),
+                is_paginated: false,
+                catalog: "c".to_string(),
+                schema: "s".to_string(),
+                table: "t".to_string(),
+                filters: Vec::new(),
+                fresh: false,
+            },
+            &tx,
+        );
+        let second_log_id = app.active_query_log_id.unwrap();
+        assert_ne!(first_log_id, second_log_id);
+        tokio::task::yield_now().await;
+        assert!(first_abort.is_finished());
+        assert!(first_count_abort.is_finished());
+
+        // A stale AsyncResult from the first query must be ignored and keep loading=true.
+        handle_async_result(
+            &mut app,
+            AsyncResult::ExecuteQuery {
+                log_id: first_log_id,
+                query_buffer: "SELECT * FROM c.s.t OFFSET 0 LIMIT 100".to_string(),
+                query_cursor: 38,
+                catalog: "c".to_string(),
+                schema: "s".to_string(),
+                table: "t".to_string(),
+                is_paginated: true,
+                filters: Vec::new(),
+                auto_split_scope: None,
+                result: Ok(crate::trino::types::QueryResults {
+                    columns: vec![crate::trino::types::Column {
+                        name: "id".to_string(),
+                        type_name: "integer".to_string(),
+                    }],
+                    data: vec![vec!["999".to_string()]],
+                    duration_ms: 5,
+                }),
+            },
+        );
+        assert!(app.loading);
+        assert_eq!(app.active_query_log_id, Some(second_log_id));
+        if let Screen::Actions(ref a) = app.screen {
+            let res = a.results.as_ref().unwrap();
+            assert!(res.loading);
+            assert_eq!(res.rows, vec![vec!["Loading...".to_string()]]);
+        } else {
+            panic!("expected Actions screen");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_next_page_ignores_stale_response_when_superseded() {
+        let mut app = App::new(sample_config(), false);
+        app.trino_client = Some(TrinoClient::new("http://127.0.0.1:1", "user").unwrap());
+        app.screen = Screen::Actions(ActionState {
+            catalog: "c".to_string(),
+            schema: "s".to_string(),
+            table: "t".to_string(),
+            results: Some(ResultsState {
+                query_buffer: "SELECT * FROM c.s.t OFFSET 0 LIMIT 100".to_string(),
+                query_cursor: 38,
+                columns: vec!["id".to_string()],
+                rows: vec![vec!["1".to_string()]],
+                catalog: "c".to_string(),
+                schema: "s".to_string(),
+                table: "t".to_string(),
+                is_paginated: true,
+                has_more_rows: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        dispatch_command(
+            &mut app,
+            Command::FetchNextPage {
+                catalog: "c".to_string(),
+                schema: "s".to_string(),
+                table: "t".to_string(),
+                offset: 100,
+                limit: 100,
+                filters: Vec::new(),
+            },
+            &tx,
+        );
+        let stale_next_page_id = app.active_next_page_log_id.unwrap();
+        let next_page_abort = app.active_next_page_abort.as_ref().unwrap().clone();
+
+        // A new ExecuteQuery supersedes the in-flight FetchNextPage.
+        dispatch_command(
+            &mut app,
+            Command::ExecuteQuery {
+                query: "SELECT 42".to_string(),
+                is_paginated: false,
+                catalog: "c".to_string(),
+                schema: "s".to_string(),
+                table: "t".to_string(),
+                filters: Vec::new(),
+                fresh: false,
+            },
+            &tx,
+        );
+        tokio::task::yield_now().await;
+        assert!(next_page_abort.is_finished());
+
+        // Stale FetchNextPage response must be ignored.
+        handle_async_result(
+            &mut app,
+            AsyncResult::FetchNextPage {
+                log_id: stale_next_page_id,
+                catalog: "c".to_string(),
+                schema: "s".to_string(),
+                table: "t".to_string(),
+                offset: 100,
+                limit: 100,
+                result: Ok(crate::trino::types::QueryResults {
+                    columns: vec![crate::trino::types::Column {
+                        name: "id".to_string(),
+                        type_name: "integer".to_string(),
+                    }],
+                    data: vec![vec!["stale".to_string()]],
+                    duration_ms: 5,
+                }),
+            },
+        );
+        if let Screen::Actions(ref a) = app.screen {
+            let res = a.results.as_ref().unwrap();
+            assert_eq!(res.rows, vec![vec!["Loading...".to_string()]]);
+        } else {
+            panic!("expected Actions screen");
+        }
+    }
+
+    #[test]
+    fn execute_query_at_max_result_rows_shows_truncation_notice_and_updates_query_limit() {
+        let mut app = App::new(sample_config(), false);
+        let log_id = app.add_query_log("SELECT * FROM c.s.t".to_string());
+        app.active_query_log_id = Some(log_id);
+        app.screen = Screen::Actions(ActionState {
+            catalog: "c".to_string(),
+            schema: "s".to_string(),
+            table: "t".to_string(),
+            custom_sql: Some("SELECT * FROM c.s.t".to_string()),
+            ..Default::default()
+        });
+
+        let rows: Vec<Vec<String>> = (0..crate::trino::client::MAX_RESULT_ROWS)
+            .map(|i| vec![i.to_string()])
+            .collect();
+        handle_async_result(
+            &mut app,
+            AsyncResult::ExecuteQuery {
+                log_id,
+                query_buffer: "SELECT * FROM c.s.t".to_string(),
+                query_cursor: 19,
+                catalog: "c".to_string(),
+                schema: "s".to_string(),
+                table: "t".to_string(),
+                is_paginated: false,
+                filters: Vec::new(),
+                auto_split_scope: None,
+                result: Ok(crate::trino::types::QueryResults {
+                    columns: vec![crate::trino::types::Column {
+                        name: "id".to_string(),
+                        type_name: "integer".to_string(),
+                    }],
+                    data: rows.clone(),
+                    duration_ms: 10,
+                }),
+            },
+        );
+
+        let notice = app
+            .notice_toast
+            .as_ref()
+            .expect("expected truncation notice");
+        assert!(notice.text.contains("Result truncated at 50,000 rows"));
+        assert!(notice.text.contains("LIMIT 50,000"));
+        assert_eq!(app.query_logs[0].sql, "SELECT * FROM c.s.t LIMIT 50000");
+        if let Screen::Actions(ref a) = app.screen {
+            let res = a.results.as_ref().unwrap();
+            assert_eq!(res.rows.len(), crate::trino::client::MAX_RESULT_ROWS);
+            assert!(res.unfiltered_rows.is_none());
+            assert_eq!(res.query_buffer, "SELECT * FROM c.s.t LIMIT 50000");
+            assert_eq!(res.query_cursor, "SELECT * FROM c.s.t LIMIT 50000".len());
+            assert_eq!(a.query_buffer, "SELECT * FROM c.s.t LIMIT 50000");
+            assert_eq!(
+                a.custom_sql.as_deref(),
+                Some("SELECT * FROM c.s.t LIMIT 50000")
+            );
+        } else {
+            panic!("expected Actions screen");
+        }
+
+        // Also rewrites an existing higher LIMIT (e.g. LIMIT 200000 -> LIMIT 50000).
+        let log_id2 = app.add_query_log("SELECT * FROM c.s.t LIMIT 200000".to_string());
+        app.active_query_log_id = Some(log_id2);
+        handle_async_result(
+            &mut app,
+            AsyncResult::ExecuteQuery {
+                log_id: log_id2,
+                query_buffer: "SELECT * FROM c.s.t LIMIT 200000".to_string(),
+                query_cursor: 32,
+                catalog: "c".to_string(),
+                schema: "s".to_string(),
+                table: "t".to_string(),
+                is_paginated: false,
+                filters: Vec::new(),
+                auto_split_scope: None,
+                result: Ok(crate::trino::types::QueryResults {
+                    columns: vec![crate::trino::types::Column {
+                        name: "id".to_string(),
+                        type_name: "integer".to_string(),
+                    }],
+                    data: rows,
+                    duration_ms: 10,
+                }),
+            },
+        );
+        if let Screen::Actions(ref a) = app.screen {
+            assert_eq!(
+                a.results.as_ref().unwrap().query_buffer,
+                "SELECT * FROM c.s.t LIMIT 50000"
+            );
+        }
     }
 }

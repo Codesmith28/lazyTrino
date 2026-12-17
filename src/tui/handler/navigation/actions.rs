@@ -51,7 +51,6 @@ pub fn populate_table_ddl_results(s: &mut ActionState) {
         is_fetching_next_page: false,
         has_more_rows: false,
         invalid_query_error: None,
-        selection_anchor: None,
         filters: Vec::new(),
         total_count: None,
         total_count_loading: false,
@@ -66,6 +65,23 @@ pub fn trigger_action(app: &mut App, action_idx: usize) -> Option<Command> {
     }
     if let Screen::Actions(ref mut s) = app.screen {
         let action = &ACTIONS[action_idx].2;
+
+        if s.table.is_empty() && s.custom_sql.is_some() {
+            if matches!(action, Action::TableView) {
+                s.selected = action_idx;
+                if app.active_panel != ActivePanel::MainViewer {
+                    app.mouse_selection_anchor = None;
+                    app.mouse_selection_current = None;
+                }
+                app.active_panel = ActivePanel::MainViewer;
+                return None;
+            }
+            app.set_notice(
+                crate::app::NoticeKind::Error,
+                "Table actions require a selected table",
+            );
+            return None;
+        }
 
         if s.metadata_loading && matches!(action, Action::Partitions | Action::Schema) {
             s.selected = action_idx;
@@ -125,7 +141,8 @@ pub fn trigger_action(app: &mut App, action_idx: usize) -> Option<Command> {
             app.mouse_selection_current = None;
         }
         app.active_panel = ActivePanel::MainViewer;
-        match action {
+        let mut abort_in_flight = false;
+        let cmd = match action {
             Action::Partitions | Action::Schema => {
                 s.results = None;
                 s.drilldown = None;
@@ -133,6 +150,7 @@ pub fn trigger_action(app: &mut App, action_idx: usize) -> Option<Command> {
                 let query = action.build_query(&s.catalog, &s.schema, &s.table);
                 s.query_cursor = query.len();
                 s.query_buffer = query;
+                abort_in_flight = true;
                 None
             }
             Action::AllTableView => {
@@ -228,6 +246,7 @@ pub fn trigger_action(app: &mut App, action_idx: usize) -> Option<Command> {
                 s.drilldown = None;
                 s.custom_sql = None;
                 populate_table_ddl_results(s);
+                abort_in_flight = true;
                 None
             }
             _ => {
@@ -248,7 +267,11 @@ pub fn trigger_action(app: &mut App, action_idx: usize) -> Option<Command> {
                     fresh: action.is_metadata(),
                 })
             }
+        };
+        if abort_in_flight {
+            app.abort_active_queries();
         }
+        cmd
     } else {
         None
     }
@@ -411,7 +434,9 @@ pub fn actions_keys(app: &mut App, key: KeyEvent) -> Option<Command> {
                         }
                         KeyCode::Char('<') | KeyCode::Left => drilldown_go_up(s),
                         KeyCode::Char('q') | KeyCode::Char(':') => {
-                            crate::tui::handler::query::begin_query_input(app);
+                            if crate::tui::handler::query::can_open_query_bar(s) {
+                                crate::tui::handler::query::begin_query_input(app);
+                            }
                             None
                         }
                         KeyCode::Char('y') => {
@@ -714,7 +739,7 @@ pub fn actions_keys(app: &mut App, key: KeyEvent) -> Option<Command> {
                             let has_query_sel = s
                                 .results
                                 .as_ref()
-                                .map(|r| r.selection_anchor.is_some())
+                                .map(|r| r.has_query_selection())
                                 .unwrap_or(false);
                             let has_mouse = app.mouse_selection_anchor.is_some()
                                 || app.mouse_selection_current.is_some()
@@ -787,7 +812,9 @@ pub fn actions_keys(app: &mut App, key: KeyEvent) -> Option<Command> {
                             None
                         }
                         KeyCode::Char('q') | KeyCode::Char(':') => {
-                            crate::tui::handler::query::begin_query_input(app);
+                            if crate::tui::handler::query::can_open_query_bar(s) {
+                                crate::tui::handler::query::begin_query_input(app);
+                            }
                             None
                         }
                         KeyCode::Char('y') => {

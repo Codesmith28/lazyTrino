@@ -135,15 +135,50 @@ pub fn copy_active_pane_content(app: &mut App) {
     }
 
     if !text_to_copy.is_empty() {
-        query::copy_to_clipboard(&text_to_copy);
-        app.copied_toast = Some((toast_summary(&text_to_copy), std::time::Instant::now()));
+        match query::try_copy_to_clipboard(&text_to_copy) {
+            Ok(()) => {
+                app.copied_toast = Some((toast_summary(&text_to_copy), std::time::Instant::now()));
+            }
+            Err(err) => {
+                app.set_notice(NoticeKind::Error, format!("Clipboard copy failed: {err}"));
+            }
+        }
     }
 }
 
 /// The native copy shortcut (`Cmd+C` / `Ctrl+Shift+C`): copies whatever is
-/// selected, most specific first — a list row range, a mouse drag, a grid
-/// visual selection or cell, then the focused list row.
+/// selected, most specific first — focused Connect textbox (excluding password),
+/// a list row range, a mouse drag, a grid visual selection or cell, then the
+/// focused list row.
 pub fn copy_current_selection(app: &mut App) {
+    if let Screen::Connect(s) = &app.screen {
+        let text = match s.focused {
+            0 => Some(s.url.clone()),
+            1 => Some(s.user.clone()),
+            _ => None, // Never copy the password field.
+        };
+        if let Some(text) = text
+            && !text.is_empty()
+        {
+            match query::try_copy_to_clipboard(&text) {
+                Ok(()) => {
+                    let summary = toast_summary(&text);
+                    app.copied_toast = Some((summary.clone(), std::time::Instant::now()));
+                    app.set_notice(NoticeKind::Success, format!("Copied ({summary})"));
+                }
+                Err(err) => {
+                    app.set_notice(NoticeKind::Error, format!("Clipboard copy failed: {err}"));
+                }
+            }
+            return;
+        }
+        app.set_notice(
+            NoticeKind::Error,
+            "Nothing to copy — focus a non-empty URL or User field",
+        );
+        return;
+    }
+
     if line_select::copy_range(app) {
         return;
     }
@@ -214,13 +249,19 @@ pub fn copy_results_selection_or_cell(app: &mut App) {
                 .min(res.rows.len().saturating_sub(1));
             let cols: Vec<usize> = res.visible_columns().iter().map(|(c, _)| *c).collect();
             let text = grid_selection_csv(res, min_r, max_r, &cols);
-            query::copy_to_clipboard(&text);
             let count = max_r.saturating_sub(min_r) + 1;
-            app.copied_toast = Some((
-                format!("Copied {count} selected row(s) with header (CSV)"),
-                std::time::Instant::now(),
-            ));
             res.exit_visual_mode();
+            match query::try_copy_to_clipboard(&text) {
+                Ok(()) => {
+                    app.copied_toast = Some((
+                        format!("Copied {count} selected row(s) with header (CSV)"),
+                        std::time::Instant::now(),
+                    ));
+                }
+                Err(err) => {
+                    app.set_notice(NoticeKind::Error, format!("Clipboard copy failed: {err}"));
+                }
+            }
         }
         crate::app::VisualMode::Block {
             anchor_row,
@@ -239,14 +280,20 @@ pub fn copy_results_selection_or_cell(app: &mut App) {
                 .filter(|c| *c >= min_c && *c <= max_c)
                 .collect();
             let text = grid_selection_csv(res, min_r, max_r, &cols);
-            query::copy_to_clipboard(&text);
             let r_count = max_r.saturating_sub(min_r) + 1;
             let c_count = cols.len();
-            app.copied_toast = Some((
-                format!("Copied {r_count}x{c_count} cell block with header (CSV)"),
-                std::time::Instant::now(),
-            ));
             res.exit_visual_mode();
+            match query::try_copy_to_clipboard(&text) {
+                Ok(()) => {
+                    app.copied_toast = Some((
+                        format!("Copied {r_count}x{c_count} cell block with header (CSV)"),
+                        std::time::Instant::now(),
+                    ));
+                }
+                Err(err) => {
+                    app.set_notice(NoticeKind::Error, format!("Clipboard copy failed: {err}"));
+                }
+            }
         }
         crate::app::VisualMode::None => {
             let cell_val = res
@@ -255,9 +302,16 @@ pub fn copy_results_selection_or_cell(app: &mut App) {
                 .and_then(|r| r.get(res.selected_col))
                 .cloned()
                 .unwrap_or_default();
-            query::copy_to_clipboard(&cell_val);
             let summary = cell_summary(&cell_val);
-            app.copied_toast = Some((format!("Copied cell: {summary}"), std::time::Instant::now()));
+            match query::try_copy_to_clipboard(&cell_val) {
+                Ok(()) => {
+                    app.copied_toast =
+                        Some((format!("Copied cell: {summary}"), std::time::Instant::now()));
+                }
+                Err(err) => {
+                    app.set_notice(NoticeKind::Error, format!("Clipboard copy failed: {err}"));
+                }
+            }
         }
     }
 }
@@ -294,13 +348,19 @@ pub fn yank_whole_row(app: &mut App) {
     let max_r = max_r.min(res.rows.len().saturating_sub(1));
     let cols: Vec<usize> = res.visible_columns().iter().map(|(c, _)| *c).collect();
     let text = grid_selection_csv(res, min_r, max_r, &cols);
-    query::copy_to_clipboard(&text);
     let count = max_r.saturating_sub(min_r) + 1;
-    app.copied_toast = Some((
-        format!("Copied {count} visible row(s) with header (CSV)"),
-        std::time::Instant::now(),
-    ));
     res.exit_visual_mode();
+    match query::try_copy_to_clipboard(&text) {
+        Ok(()) => {
+            app.copied_toast = Some((
+                format!("Copied {count} visible row(s) with header (CSV)"),
+                std::time::Instant::now(),
+            ));
+        }
+        Err(err) => {
+            app.set_notice(NoticeKind::Error, format!("Clipboard copy failed: {err}"));
+        }
+    }
 }
 
 pub fn toast_summary(text: &str) -> String {
@@ -367,5 +427,41 @@ mod tests {
             format_csv_row(["line1\nline2", "ok"]),
             "\"line1\nline2\",ok"
         );
+    }
+
+    #[test]
+    fn connect_screen_copy_respects_focused_field_and_skips_password() {
+        let mut app = App::new(crate::config::ConnectionConfig::default(), false);
+        app.screen = Screen::Connect(crate::app::ConnectState {
+            url: "https://trino.internal:8443".into(),
+            user: "analyst".into(),
+            password: "super-secret-password".into(),
+            focused: 0,
+            loading: false,
+            error: None,
+        });
+
+        copy_current_selection(&mut app);
+        assert_eq!(
+            app.copied_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("https://trino.internal:8443")
+        );
+
+        app.copied_toast = None;
+        if let Screen::Connect(ref mut s) = app.screen {
+            s.focused = 1;
+        }
+        copy_current_selection(&mut app);
+        assert_eq!(
+            app.copied_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("analyst")
+        );
+
+        app.copied_toast = None;
+        if let Screen::Connect(ref mut s) = app.screen {
+            s.focused = 2;
+        }
+        copy_current_selection(&mut app);
+        assert!(app.copied_toast.is_none());
     }
 }
