@@ -21,6 +21,14 @@ use super::error::TrinoClientError;
 use super::queries;
 use super::types::{QueryResults, TrinoResponse, format_value};
 
+/// Maximum number of rows buffered in memory for a single TUI query.
+/// Queries exceeding this cap are truncated and cancelled on Trino via `DELETE`.
+pub const MAX_RESULT_ROWS: usize = 50_000;
+
+/// Queries returning more than this many rows are not stored in `QueryCache`
+/// to avoid deep-cloning tens of thousands of rows on completion.
+pub const MAX_CACHEABLE_ROWS: usize = 10_000;
+
 #[derive(Clone, Debug)]
 pub struct TrinoClient {
     http: reqwest::Client,
@@ -28,6 +36,7 @@ pub struct TrinoClient {
     user: String,
     password: Option<String>,
     cache: Arc<Mutex<QueryCache>>,
+    max_result_rows: usize,
 }
 
 impl TrinoClient {
@@ -52,6 +61,7 @@ impl TrinoClient {
         let http = reqwest::Client::builder()
             .danger_accept_invalid_certs(true)
             .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(120))
             .build()
             .map_err(|source| TrinoClientError::HttpClientBuild { source })?;
 
@@ -66,7 +76,26 @@ impl TrinoClient {
             user: user.to_string(),
             password,
             cache: Arc::new(Mutex::new(QueryCache::new(cache_limit))),
+            max_result_rows: MAX_RESULT_ROWS,
         })
+    }
+
+    /// Overrides the maximum number of rows buffered per query (defaults to [`MAX_RESULT_ROWS`]).
+    pub fn with_max_result_rows(mut self, max_rows: usize) -> Self {
+        self.max_result_rows = max_rows;
+        self
+    }
+
+    /// Rebuilds the underlying HTTP client with TLS certificate verification
+    /// enabled (`insecure = false`) or disabled (`insecure = true`).
+    pub fn with_tls_insecure(mut self, insecure: bool) -> Result<Self, TrinoClientError> {
+        self.http = reqwest::Client::builder()
+            .danger_accept_invalid_certs(insecure)
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .map_err(|source| TrinoClientError::HttpClientBuild { source })?;
+        Ok(self)
     }
 
     fn headers(&self) -> Result<HeaderMap, TrinoClientError> {
@@ -85,7 +114,7 @@ impl TrinoClient {
     }
 
     fn rewrite_uri(&self, uri: &str) -> String {
-        if let Some(path) = uri.split("/v1/statement/").nth(1) {
+        if let Some((_, path)) = uri.split_once("/v1/statement/") {
             format!("{}/v1/statement/{path}", self.server_url)
         } else {
             uri.to_string()
@@ -130,7 +159,13 @@ impl TrinoClient {
     }
 
     /// Runs `sql`, answered from the cache when a fresh copy is there.
+    /// Mutating statements (e.g. `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`)
+    /// are never read from or written to the cache.
     pub async fn execute(&self, sql: &str) -> Result<QueryResults, TrinoClientError> {
+        if !is_cacheable_sql(sql) {
+            return self.run(sql).await;
+        }
+
         if let Ok(mut cache) = self.cache.lock()
             && let Some(cached) = cache.get(sql)
         {
@@ -138,7 +173,9 @@ impl TrinoClient {
         }
 
         let results = self.run(sql).await?;
-        if let Ok(mut cache) = self.cache.lock() {
+        if results.data.len() <= MAX_CACHEABLE_ROWS
+            && let Ok(mut cache) = self.cache.lock()
+        {
             cache.insert(sql.to_string(), results.clone());
         }
         Ok(results)
@@ -184,14 +221,31 @@ impl TrinoClient {
 
         let mut columns = data.columns.clone().unwrap_or_default();
         let mut all_data: Vec<Vec<String>> = Vec::new();
+        let (has_rows, mut truncated) = if let Some(rows) = &data.data {
+            append_capped_rows(
+                &mut all_data,
+                rows,
+                self.max_result_rows,
+                data.next_uri.is_some(),
+            )
+        } else {
+            (false, false)
+        };
 
-        if let Some(rows) = &data.data {
-            for row in rows {
-                all_data.push(row.iter().map(format_value).collect());
+        let mut poll_delay_ms: u64 = if has_rows { 0 } else { 50 };
+        let mut cancel_guard = CancelGuard {
+            http: self.http.clone(),
+            headers: headers.clone(),
+            user: self.user.clone(),
+            password: self.password.clone(),
+            next_uri: data.next_uri.as_ref().map(|u| self.rewrite_uri(u)),
+        };
+
+        while !truncated && let Some(ref next_uri) = data.next_uri {
+            if poll_delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(poll_delay_ms)).await;
             }
-        }
 
-        while let Some(ref next_uri) = data.next_uri {
             let uri = self.rewrite_uri(next_uri);
 
             let mut req = self.http.get(&uri).headers(headers.clone());
@@ -210,6 +264,7 @@ impl TrinoClient {
 
             data = Self::parse_response(resp, "pagination").await?;
             Self::ensure_success(&data)?;
+            cancel_guard.set_next_uri(data.next_uri.as_ref().map(|u| self.rewrite_uri(u)));
 
             if columns.is_empty()
                 && let Some(ref cols) = data.columns
@@ -217,11 +272,34 @@ impl TrinoClient {
                 columns = cols.clone();
             }
 
-            if let Some(rows) = &data.data {
-                for row in rows {
-                    all_data.push(row.iter().map(format_value).collect());
-                }
-            }
+            let page_has_rows = if let Some(rows) = &data.data {
+                let (has, page_truncated) = append_capped_rows(
+                    &mut all_data,
+                    rows,
+                    self.max_result_rows,
+                    data.next_uri.is_some(),
+                );
+                truncated = page_truncated;
+                has
+            } else {
+                false
+            };
+
+            poll_delay_ms = if page_has_rows {
+                0
+            } else if poll_delay_ms == 0 {
+                50
+            } else {
+                (poll_delay_ms * 2).min(250)
+            };
+        }
+
+        if truncated {
+            // Leave `cancel_guard` armed so dropping it sends `DELETE` to
+            // `next_uri` and cancels any remaining pages on Trino.
+            drop(cancel_guard);
+        } else {
+            cancel_guard.disarm();
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -269,6 +347,28 @@ impl TrinoClient {
     }
 }
 
+fn append_capped_rows(
+    all_data: &mut Vec<Vec<String>>,
+    rows: &[Vec<Option<serde_json::Value>>],
+    max_rows: usize,
+    has_next_uri: bool,
+) -> (bool, bool) {
+    let has_rows = !rows.is_empty();
+    let remaining = max_rows.saturating_sub(all_data.len());
+    if rows.len() > remaining {
+        for row in rows.iter().take(remaining) {
+            all_data.push(row.iter().map(format_value).collect());
+        }
+        (has_rows, true)
+    } else {
+        for row in rows {
+            all_data.push(row.iter().map(format_value).collect());
+        }
+        let truncated = all_data.len() >= max_rows && has_next_uri;
+        (has_rows, truncated)
+    }
+}
+
 fn format_response_body(body: &[u8]) -> String {
     let body = String::from_utf8_lossy(body);
     let body = body.trim();
@@ -306,6 +406,70 @@ pub fn extract_parquet_mismatch_column(message: &str) -> Option<&str> {
 /// ([col, ...] ...)" when the catalog's declared type for a column doesn't
 /// match what a Parquet file actually stores (schema drift). Say which
 /// column to leave out, since the bare message doesn't make that obvious.
+struct CancelGuard {
+    http: reqwest::Client,
+    headers: HeaderMap,
+    user: String,
+    password: Option<String>,
+    next_uri: Option<String>,
+}
+
+impl CancelGuard {
+    fn set_next_uri(&mut self, uri: Option<String>) {
+        self.next_uri = uri;
+    }
+
+    fn disarm(&mut self) {
+        self.next_uri = None;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if let Some(uri) = self.next_uri.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let mut req = self.http.delete(&uri).headers(self.headers.clone());
+            if let Some(ref pass) = self.password {
+                req = req.basic_auth(&self.user, Some(pass));
+            }
+            handle.spawn(async move {
+                let _ = req.send().await;
+            });
+        }
+    }
+}
+
+fn is_cacheable_sql(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(after_line) = rest.strip_prefix("--") {
+            rest = match after_line.find('\n') {
+                Some(idx) => after_line[idx + 1..].trim_start(),
+                None => "",
+            };
+        } else if let Some(after_block) = rest.strip_prefix("/*") {
+            rest = match after_block.find("*/") {
+                Some(idx) => after_block[idx + 2..].trim_start(),
+                None => "",
+            };
+        } else {
+            break;
+        }
+    }
+
+    let keyword: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .to_ascii_uppercase();
+
+    matches!(
+        keyword.as_str(),
+        "SELECT" | "WITH" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "VALUES" | "TABLE"
+    )
+}
+
 fn with_parquet_mismatch_hint(message: String) -> String {
     let Some(column) = extract_parquet_mismatch_column(&message) else {
         return message;
@@ -768,5 +932,245 @@ mod tests {
             }
             other => panic!("expected ResponseParseFailed error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn non_select_statements_bypass_the_cache() {
+        let mut server = mockito::Server::new_async().await;
+        let insert_mock = server
+            .mock("POST", "/v1/statement")
+            .match_body("INSERT INTO t VALUES (1)")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"id":"q_ins","data":[[1]]}"#)
+            .expect(2)
+            .create_async()
+            .await;
+
+        let select_mock = server
+            .mock("POST", "/v1/statement")
+            .match_body("/* leading comment */\n-- another\nSELECT 1")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"id":"q_sel","data":[[1]]}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = TrinoClient::new(&server.url(), "test_user").unwrap();
+
+        client.execute("INSERT INTO t VALUES (1)").await.unwrap();
+        assert!(!client.is_cached("INSERT INTO t VALUES (1)"));
+        client.execute("INSERT INTO t VALUES (1)").await.unwrap();
+
+        let commented_select = "/* leading comment */\n-- another\nSELECT 1";
+        client.execute(commented_select).await.unwrap();
+        assert!(client.is_cached(commented_select));
+        client.execute(commented_select).await.unwrap();
+
+        assert!(!is_cacheable_sql("UPDATE t SET a = 1"));
+        assert!(!is_cacheable_sql("DELETE FROM t"));
+        assert!(!is_cacheable_sql("CREATE TABLE t (a INT)"));
+        assert!(!is_cacheable_sql("DROP TABLE t"));
+
+        insert_mock.assert_async().await;
+        select_mock.assert_async().await;
+    }
+
+    #[test]
+    fn rewrite_uri_uses_first_statement_segment() {
+        let client = TrinoClient::new("https://trino.local:8443/", "test_user").unwrap();
+        let rewritten = client.rewrite_uri(
+            "http://internal:8080/v1/statement/executing/20260101_0001/v1/statement/extra",
+        );
+        assert_eq!(
+            rewritten,
+            "https://trino.local:8443/v1/statement/executing/20260101_0001/v1/statement/extra"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_poll_pages_back_off_and_collect_final_rows() {
+        let mut server = mockito::Server::new_async().await;
+        let next_uri = format!("{}/v1/statement/executing/q_poll/1", server.url());
+
+        let first = server
+            .mock("POST", "/v1/statement")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(r#"{{"id":"q_poll","nextUri":"{next_uri}"}}"#))
+            .create_async()
+            .await;
+
+        let second = server
+            .mock("GET", "/v1/statement/executing/q_poll/1")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"id":"q_poll","columns":[{"name":"v","type":"integer"}],"data":[[42]]}"#)
+            .create_async()
+            .await;
+
+        let client = TrinoClient::new(&server.url(), "test_user").unwrap();
+        let results = client.execute("SELECT 42").await.unwrap();
+
+        first.assert_async().await;
+        second.assert_async().await;
+        assert_eq!(results.data, vec![vec!["42"]]);
+    }
+
+    #[tokio::test]
+    async fn dropping_run_future_mid_poll_sends_delete_cancellation() {
+        let mut server = mockito::Server::new_async().await;
+        let next_uri = format!("{}/v1/statement/executing/q_cancel/1", server.url());
+
+        let first = server
+            .mock("POST", "/v1/statement")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(r#"{{"id":"q_cancel","nextUri":"{next_uri}"}}"#))
+            .create_async()
+            .await;
+
+        let poll_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let poll_started_clone = poll_started.clone();
+
+        let _second = server
+            .mock("GET", "/v1/statement/executing/q_cancel/1")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_chunked_body(move |_w| {
+                poll_started_clone.notify_one();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                Ok(())
+            })
+            .create_async()
+            .await;
+
+        let cancel_mock = server
+            .mock("DELETE", "/v1/statement/executing/q_cancel/1")
+            .match_header("X-Trino-User", "test_user")
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = TrinoClient::new(&server.url(), "test_user").unwrap();
+        tokio::select! {
+            res = client.execute_fresh("SELECT 1") => {
+                panic!("expected cancellation before completion, got {res:?}");
+            }
+            _ = poll_started.notified() => {}
+        }
+
+        // Give the spawned DELETE task a moment to complete.
+        for _ in 0..50 {
+            if cancel_mock.matched_async().await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        first.assert_async().await;
+        cancel_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn run_caps_rows_at_max_result_rows_and_sends_delete_cancellation() {
+        let mut server = mockito::Server::new_async().await;
+        let next_uri_1 = format!("{}/v1/statement/executing/q_cap/1", server.url());
+        let next_uri_2 = format!("{}/v1/statement/executing/q_cap/2", server.url());
+
+        let first = server
+            .mock("POST", "/v1/statement")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(
+                r#"{{"id":"q_cap","columns":[{{"name":"v","type":"integer"}}],"data":[[1],[2]],"nextUri":"{next_uri_1}"}}"#
+            ))
+            .create_async()
+            .await;
+
+        let second = server
+            .mock("GET", "/v1/statement/executing/q_cap/1")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(
+                r#"{{"id":"q_cap","data":[[3],[4],[5]],"nextUri":"{next_uri_2}"}}"#
+            ))
+            .create_async()
+            .await;
+
+        // Page 2 must never be fetched once the cap is reached; instead next_uri_2 is cancelled.
+        let third_unreached = server
+            .mock("GET", "/v1/statement/executing/q_cap/2")
+            .with_status(200)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let cancel_mock = server
+            .mock("DELETE", "/v1/statement/executing/q_cap/2")
+            .match_header("X-Trino-User", "test_user")
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = TrinoClient::new(&server.url(), "test_user")
+            .unwrap()
+            .with_max_result_rows(4);
+        let results = client.execute("SELECT v FROM big_table").await.unwrap();
+
+        for _ in 0..50 {
+            if cancel_mock.matched_async().await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        first.assert_async().await;
+        second.assert_async().await;
+        third_unreached.assert_async().await;
+        cancel_mock.assert_async().await;
+        assert_eq!(
+            results.data,
+            vec![vec!["1"], vec!["2"], vec!["3"], vec!["4"]]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_skips_cache_when_results_exceed_max_cacheable_rows() {
+        let mut server = mockito::Server::new_async().await;
+        let row_count = MAX_CACHEABLE_ROWS + 1;
+        let mut rows_json = String::from("[");
+        for i in 0..row_count {
+            if i > 0 {
+                rows_json.push(',');
+            }
+            rows_json.push_str(&format!("[{i}]"));
+        }
+        rows_json.push(']');
+
+        let mock = server
+            .mock("POST", "/v1/statement")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(
+                r#"{{"id":"q_huge","columns":[{{"name":"v","type":"integer"}}],"data":{rows_json}}}"#
+            ))
+            .expect(2)
+            .create_async()
+            .await;
+
+        let client = TrinoClient::new(&server.url(), "test_user").unwrap();
+        let sql = "SELECT v FROM huge_table";
+        let first = client.execute(sql).await.unwrap();
+        assert_eq!(first.data.len(), row_count);
+        assert!(!client.is_cached(sql));
+
+        // Second execution must hit Trino again because the huge result was not cached.
+        let second = client.execute(sql).await.unwrap();
+        assert_eq!(second.data.len(), row_count);
+        mock.assert_async().await;
     }
 }
