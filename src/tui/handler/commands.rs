@@ -223,6 +223,35 @@ fn auto_split_scope_notice(pred: &str) -> String {
     format!("Scoped to {pred} (older partitions failed split generation)")
 }
 
+fn supports_sql_limit(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(after_line) = rest.strip_prefix("--") {
+            match after_line.find('\n') {
+                Some(idx) => rest = after_line[idx + 1..].trim_start(),
+                None => return false,
+            }
+        } else if let Some(after_block) = rest.strip_prefix("/*") {
+            match after_block.find("*/") {
+                Some(idx) => rest = after_block[idx + 2..].trim_start(),
+                None => return false,
+            }
+        } else if let Some(after_paren) = rest.strip_prefix('(') {
+            rest = after_paren.trim_start();
+        } else {
+            break;
+        }
+    }
+    let kw_end = rest
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(rest.len());
+    let kw = &rest[..kw_end];
+    kw.eq_ignore_ascii_case("SELECT")
+        || kw.eq_ignore_ascii_case("WITH")
+        || kw.eq_ignore_ascii_case("VALUES")
+        || kw.eq_ignore_ascii_case("TABLE")
+}
+
 fn build_split_recovery_context(
     app: &App,
     catalog: &str,
@@ -1283,8 +1312,8 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
         }
         AsyncResult::ExecuteQuery {
             log_id,
-            query_buffer,
-            query_cursor,
+            mut query_buffer,
+            mut query_cursor,
             catalog,
             schema,
             table,
@@ -1334,12 +1363,24 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                     if let Some(msg) = scoped_notice {
                         app.set_notice(NoticeKind::Success, msg);
                     }
-                    if results.data.len() >= crate::trino::client::MAX_RESULT_ROWS {
+                    let truncated_to_cap =
+                        results.data.len() >= crate::trino::client::MAX_RESULT_ROWS;
+                    if truncated_to_cap {
+                        if supports_sql_limit(&query_buffer) {
+                            query_buffer = queries::update_query_limit(
+                                &query_buffer,
+                                crate::trino::client::MAX_RESULT_ROWS,
+                            );
+                            query_cursor = query_buffer.len();
+                            app.update_query_log_sql(log_id, query_buffer.clone());
+                        }
                         app.set_notice(
                             NoticeKind::Error,
                             format!(
-                                "Result truncated at {} rows — add LIMIT or filter to narrow results",
-                                crate::app::format_count(crate::trino::client::MAX_RESULT_ROWS),
+                                "Result truncated at {limit} rows — query updated to LIMIT {limit} (adjust LIMIT or filter to narrow results)",
+                                limit = crate::app::format_count(
+                                    crate::trino::client::MAX_RESULT_ROWS
+                                ),
                             ),
                         );
                     }
@@ -1476,6 +1517,9 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
                             }
                             a.query_buffer = res.query_buffer.clone();
                             a.query_cursor = res.query_cursor;
+                            if truncated_to_cap && a.custom_sql.is_some() {
+                                a.custom_sql = Some(res.query_buffer.clone());
+                            }
                             a.results = Some(res);
                             applied_to_table = true;
                         }
@@ -3241,12 +3285,15 @@ mod tests {
     }
 
     #[test]
-    fn execute_query_at_max_result_rows_shows_truncation_notice_and_skips_unfiltered_clone() {
+    fn execute_query_at_max_result_rows_shows_truncation_notice_and_updates_query_limit() {
         let mut app = App::new(sample_config(), false);
+        let log_id = app.add_query_log("SELECT * FROM c.s.t".to_string());
+        app.active_query_log_id = Some(log_id);
         app.screen = Screen::Actions(ActionState {
             catalog: "c".to_string(),
             schema: "s".to_string(),
             table: "t".to_string(),
+            custom_sql: Some("SELECT * FROM c.s.t".to_string()),
             ..Default::default()
         });
 
@@ -3256,9 +3303,57 @@ mod tests {
         handle_async_result(
             &mut app,
             AsyncResult::ExecuteQuery {
-                log_id: 1,
+                log_id,
                 query_buffer: "SELECT * FROM c.s.t".to_string(),
                 query_cursor: 19,
+                catalog: "c".to_string(),
+                schema: "s".to_string(),
+                table: "t".to_string(),
+                is_paginated: false,
+                filters: Vec::new(),
+                auto_split_scope: None,
+                result: Ok(crate::trino::types::QueryResults {
+                    columns: vec![crate::trino::types::Column {
+                        name: "id".to_string(),
+                        type_name: "integer".to_string(),
+                    }],
+                    data: rows.clone(),
+                    duration_ms: 10,
+                }),
+            },
+        );
+
+        let notice = app
+            .notice_toast
+            .as_ref()
+            .expect("expected truncation notice");
+        assert!(notice.text.contains("Result truncated at 50,000 rows"));
+        assert!(notice.text.contains("LIMIT 50,000"));
+        assert_eq!(app.query_logs[0].sql, "SELECT * FROM c.s.t LIMIT 50000");
+        if let Screen::Actions(ref a) = app.screen {
+            let res = a.results.as_ref().unwrap();
+            assert_eq!(res.rows.len(), crate::trino::client::MAX_RESULT_ROWS);
+            assert!(res.unfiltered_rows.is_none());
+            assert_eq!(res.query_buffer, "SELECT * FROM c.s.t LIMIT 50000");
+            assert_eq!(res.query_cursor, "SELECT * FROM c.s.t LIMIT 50000".len());
+            assert_eq!(a.query_buffer, "SELECT * FROM c.s.t LIMIT 50000");
+            assert_eq!(
+                a.custom_sql.as_deref(),
+                Some("SELECT * FROM c.s.t LIMIT 50000")
+            );
+        } else {
+            panic!("expected Actions screen");
+        }
+
+        // Also rewrites an existing higher LIMIT (e.g. LIMIT 200000 -> LIMIT 50000).
+        let log_id2 = app.add_query_log("SELECT * FROM c.s.t LIMIT 200000".to_string());
+        app.active_query_log_id = Some(log_id2);
+        handle_async_result(
+            &mut app,
+            AsyncResult::ExecuteQuery {
+                log_id: log_id2,
+                query_buffer: "SELECT * FROM c.s.t LIMIT 200000".to_string(),
+                query_cursor: 32,
                 catalog: "c".to_string(),
                 schema: "s".to_string(),
                 table: "t".to_string(),
@@ -3275,18 +3370,11 @@ mod tests {
                 }),
             },
         );
-
-        let notice = app
-            .notice_toast
-            .as_ref()
-            .expect("expected truncation notice");
-        assert!(notice.text.contains("Result truncated at 50,000 rows"));
         if let Screen::Actions(ref a) = app.screen {
-            let res = a.results.as_ref().unwrap();
-            assert_eq!(res.rows.len(), crate::trino::client::MAX_RESULT_ROWS);
-            assert!(res.unfiltered_rows.is_none());
-        } else {
-            panic!("expected Actions screen");
+            assert_eq!(
+                a.results.as_ref().unwrap().query_buffer,
+                "SELECT * FROM c.s.t LIMIT 50000"
+            );
         }
     }
 }
