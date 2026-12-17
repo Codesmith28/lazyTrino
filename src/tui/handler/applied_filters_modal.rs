@@ -58,6 +58,9 @@ pub fn open_applied_filters_modal(app: &mut App) {
                     ColumnFilter::Numeric(num) => {
                         format!("{} {}", num.op.as_str(), num.raw_value)
                     }
+                    ColumnFilter::Text(tf) => {
+                        format!("{} '{}'", tf.op.as_str(), tf.value)
+                    }
                     ColumnFilter::Values(vals) => {
                         let mut sorted_vals: Vec<_> = vals.iter().cloned().collect();
                         sorted_vals.sort();

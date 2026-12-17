@@ -18,7 +18,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 
 use crate::app::{
     Action, App, ColumnFilter, FilterModalState, FilterMode, Mode, NumericFilter, NumericFocus,
-    NumericOp, Screen, VerticalColumn,
+    NumericOp, Screen, TextFilter, TextOp, VerticalColumn,
 };
 use crate::tui::handler::Command;
 use crate::tui::handler::navigation::normalize_key_code;
@@ -65,24 +65,45 @@ pub fn is_numeric_column(
 fn modal_selection(
     filter: Option<&ColumnFilter>,
     values: &[String],
-) -> (FilterMode, HashSet<String>, NumericOp, String) {
+) -> (
+    FilterMode,
+    HashSet<String>,
+    NumericOp,
+    String,
+    TextOp,
+    String,
+) {
     match filter {
         Some(ColumnFilter::Numeric(num)) => (
             FilterMode::Numeric,
             values.iter().cloned().collect(),
             num.op,
             num.raw_value.clone(),
+            TextOp::Contains,
+            String::new(),
+        ),
+        Some(ColumnFilter::Text(tf)) => (
+            FilterMode::Text,
+            values.iter().cloned().collect(),
+            NumericOp::Lt,
+            String::new(),
+            tf.op,
+            tf.value.clone(),
         ),
         Some(ColumnFilter::Values(existing)) => (
             FilterMode::Values,
             existing.clone(),
             NumericOp::Lt,
             String::new(),
+            TextOp::Contains,
+            String::new(),
         ),
         None => (
             FilterMode::Values,
             values.iter().cloned().collect(),
             NumericOp::Lt,
+            String::new(),
+            TextOp::Contains,
             String::new(),
         ),
     }
@@ -124,7 +145,12 @@ pub fn open_filter_modal(app: &mut App) -> Option<Command> {
         && let Some(ref mut res) = action_state.results
         && !res.columns.is_empty()
     {
-        let is_all_table_view = action_state.selected == Action::AllTableView.index();
+        let is_table_view = matches!(
+            crate::app::ACTIONS
+                .get(action_state.selected)
+                .map(|(_, _, a)| a),
+            Some(Action::AllTableView | Action::TableView)
+        ) && action_state.custom_sql.is_none();
         let col_idx = res.selected_col.min(res.columns.len().saturating_sub(1));
         let col_name = res.columns[col_idx].clone();
 
@@ -137,7 +163,7 @@ pub fn open_filter_modal(app: &mut App) -> Option<Command> {
             .vertical_schema_cols
             .iter()
             .any(|c| c.name.eq_ignore_ascii_case(&col_name));
-        let search_table = can_fetch && is_all_table_view && res.is_paginated && is_table_column;
+        let search_table = can_fetch && is_table_view && res.is_paginated && is_table_column;
         let loading = search_table && !res.col_values_full.contains(&col_name);
 
         let values = if loading {
@@ -161,7 +187,7 @@ pub fn open_filter_modal(app: &mut App) -> Option<Command> {
         let note = (!loading && res.col_values_truncated.contains(&col_name)).then(truncated_note);
 
         let is_numeric = is_numeric_column(&col_name, &app.vertical_schema_cols, &values);
-        let (mode, selected_values, numeric_op, numeric_input) =
+        let (mode, selected_values, numeric_op, numeric_input, text_op, text_input) =
             modal_selection(res.column_filters.get(&col_name), &values);
 
         app.filter_modal = Some(FilterModalState {
@@ -185,6 +211,8 @@ pub fn open_filter_modal(app: &mut App) -> Option<Command> {
             numeric_focus: NumericFocus::Value,
             numeric_error: None,
             last_op_char: None,
+            text_op,
+            text_input,
             loading,
             note,
             search_table,
@@ -252,14 +280,18 @@ pub fn column_values_loaded(
         && m.loading
         && m.column_name == column
     {
-        let (mode, selected_values, numeric_op, numeric_input) =
+        let (mode, selected_values, numeric_op, numeric_input, text_op, text_input) =
             modal_selection(res.column_filters.get(column), &values);
         m.is_numeric_col = is_numeric_column(column, &app.vertical_schema_cols, &values);
-        m.mode = mode;
+        if m.mode == FilterMode::Values {
+            m.mode = mode;
+            m.numeric_op = numeric_op;
+            m.numeric_input = numeric_input;
+            m.text_op = text_op;
+            m.text_input = text_input;
+        }
         m.values = values;
         m.selected_values = selected_values;
-        m.numeric_op = numeric_op;
-        m.numeric_input = numeric_input;
         m.cursor = 0;
         m.scroll = 0;
         m.loading = false;
@@ -370,15 +402,28 @@ pub fn column_search_loaded(
 }
 
 pub fn handle_filter_modal_key(app: &mut App, key: KeyEvent) -> Option<Command> {
-    // Until the full value list arrives there is nothing to pick from.
-    if app.filter_modal.as_ref().is_some_and(|m| m.loading) {
-        if key.code == KeyCode::Esc {
-            app.mode = Mode::Normal;
-            app.filter_modal = None;
+    let mode = app.filter_modal.as_ref().map(|m| m.mode)?;
+    // Until the full value list arrives there is nothing to pick from in Values
+    // mode, though Tab still lets the user switch straight to Numeric/Text mode.
+    if mode == FilterMode::Values && app.filter_modal.as_ref().is_some_and(|m| m.loading) {
+        match key.code {
+            KeyCode::Esc => {
+                app.mode = Mode::Normal;
+                app.filter_modal = None;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                if let Some(ref mut m) = app.filter_modal {
+                    m.mode = if m.is_numeric_col {
+                        FilterMode::Numeric
+                    } else {
+                        FilterMode::Text
+                    };
+                }
+            }
+            _ => {}
         }
         return None;
     }
-    let mode = app.filter_modal.as_ref().map(|m| m.mode)?;
     let is_numeric_col = app
         .filter_modal
         .as_ref()
@@ -387,6 +432,7 @@ pub fn handle_filter_modal_key(app: &mut App, key: KeyEvent) -> Option<Command> 
 
     match mode {
         FilterMode::Numeric => handle_numeric_modal_key(app, key),
+        FilterMode::Text => handle_text_modal_key(app, key),
         FilterMode::Values => handle_values_modal_key(app, key, is_numeric_col),
     }
 }
@@ -414,6 +460,12 @@ fn cycle_op_right(op: NumericOp) -> NumericOp {
 }
 
 fn handle_numeric_modal_key(app: &mut App, key: KeyEvent) -> Option<Command> {
+    if super::query::is_textbox_copy_key(key, true) {
+        if let Some(text) = app.filter_modal.as_ref().map(|m| m.numeric_input.clone()) {
+            super::query::copy_textbox_to_clipboard(app, &text);
+        }
+        return None;
+    }
     // Backspace-style deletion first, so Ctrl+H / Ctrl+W don't hit the h/w-style shortcuts.
     if let Some(kind) = super::text_edit::deletion(&key) {
         if let Some(ref mut m) = app.filter_modal {
@@ -592,7 +644,139 @@ fn handle_numeric_modal_key(app: &mut App, key: KeyEvent) -> Option<Command> {
     }
 }
 
+fn cycle_text_op_left(op: TextOp) -> TextOp {
+    match op {
+        TextOp::Contains => TextOp::NotEquals,
+        TextOp::NotContains => TextOp::Contains,
+        TextOp::Equals => TextOp::NotContains,
+        TextOp::NotEquals => TextOp::Equals,
+    }
+}
+
+fn cycle_text_op_right(op: TextOp) -> TextOp {
+    match op {
+        TextOp::Contains => TextOp::NotContains,
+        TextOp::NotContains => TextOp::Equals,
+        TextOp::Equals => TextOp::NotEquals,
+        TextOp::NotEquals => TextOp::Contains,
+    }
+}
+
+fn handle_text_modal_key(app: &mut App, key: KeyEvent) -> Option<Command> {
+    if super::query::is_textbox_copy_key(key, true) {
+        if let Some(text) = app.filter_modal.as_ref().map(|m| m.text_input.clone()) {
+            super::query::copy_textbox_to_clipboard(app, &text);
+        }
+        return None;
+    }
+    if let Some(kind) = super::text_edit::deletion(&key) {
+        if let Some(ref mut m) = app.filter_modal {
+            super::text_edit::delete_back(&mut m.text_input, kind);
+        }
+        return None;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            app.mode = Mode::Normal;
+            app.filter_modal = None;
+            None
+        }
+        KeyCode::Tab | KeyCode::BackTab => {
+            if let Some(ref mut m) = app.filter_modal {
+                m.mode = FilterMode::Values;
+            }
+            None
+        }
+        KeyCode::Enter => apply_filter_modal(app),
+        KeyCode::Up => {
+            if let Some(ref mut m) = app.filter_modal {
+                m.numeric_focus = NumericFocus::Operator;
+            }
+            None
+        }
+        KeyCode::Down => {
+            if let Some(ref mut m) = app.filter_modal {
+                m.numeric_focus = NumericFocus::Value;
+            }
+            None
+        }
+        KeyCode::Left => {
+            if let Some(ref mut m) = app.filter_modal {
+                m.text_op = cycle_text_op_left(m.text_op);
+            }
+            None
+        }
+        KeyCode::Right => {
+            if let Some(ref mut m) = app.filter_modal {
+                m.text_op = cycle_text_op_right(m.text_op);
+            }
+            None
+        }
+        KeyCode::Delete => {
+            if let Some(ref mut m) = app.filter_modal {
+                m.text_input.clear();
+            }
+            None
+        }
+        KeyCode::Char(c)
+            if !c.is_ascii_control()
+                && !key.modifiers.intersects(
+                    crossterm::event::KeyModifiers::CONTROL
+                        | crossterm::event::KeyModifiers::SUPER
+                        | crossterm::event::KeyModifiers::ALT,
+                ) =>
+        {
+            if let Some(ref mut m) = app.filter_modal {
+                if m.numeric_focus == NumericFocus::Operator {
+                    match c {
+                        'h' => {
+                            m.text_op = cycle_text_op_left(m.text_op);
+                            return None;
+                        }
+                        'l' => {
+                            m.text_op = cycle_text_op_right(m.text_op);
+                            return None;
+                        }
+                        '1' => {
+                            m.text_op = TextOp::Contains;
+                            return None;
+                        }
+                        '2' => {
+                            m.text_op = TextOp::NotContains;
+                            return None;
+                        }
+                        '3' => {
+                            m.text_op = TextOp::Equals;
+                            return None;
+                        }
+                        '4' => {
+                            m.text_op = TextOp::NotEquals;
+                            return None;
+                        }
+                        'j' => {
+                            m.numeric_focus = NumericFocus::Value;
+                            return None;
+                        }
+                        _ => {
+                            m.numeric_focus = NumericFocus::Value;
+                        }
+                    }
+                }
+                m.text_input.push(c);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn handle_values_modal_key(app: &mut App, key: KeyEvent, is_numeric_col: bool) -> Option<Command> {
+    if super::query::is_textbox_copy_key(key, true) {
+        if let Some(text) = app.filter_modal.as_ref().map(|m| m.search_query.clone()) {
+            super::query::copy_textbox_to_clipboard(app, &text);
+        }
+        return None;
+    }
     let is_searching = app
         .filter_modal
         .as_ref()
@@ -651,13 +835,20 @@ fn handle_values_modal_key(app: &mut App, key: KeyEvent, is_numeric_col: bool) -
 
     let code = normalize_key_code(key.code);
     match code {
-        KeyCode::Tab | KeyCode::BackTab if is_numeric_col => {
+        KeyCode::Tab | KeyCode::BackTab => {
             if let Some(ref mut m) = app.filter_modal {
-                m.mode = FilterMode::Numeric;
-                if let Some((op, num_str)) = NumericOp::from_str_prefix(&m.search_query) {
-                    m.numeric_op = op;
-                    m.numeric_input = num_str.to_string();
-                    m.search_query.clear();
+                if is_numeric_col {
+                    m.mode = FilterMode::Numeric;
+                    if let Some((op, num_str)) = NumericOp::from_str_prefix(&m.search_query) {
+                        m.numeric_op = op;
+                        m.numeric_input = num_str.to_string();
+                        m.search_query.clear();
+                    }
+                } else {
+                    m.mode = FilterMode::Text;
+                    if m.text_input.is_empty() && !m.search_query.is_empty() {
+                        m.text_input = std::mem::take(&mut m.search_query);
+                    }
                 }
             }
             None
@@ -807,6 +998,9 @@ pub fn apply_filter_modal(app: &mut App) -> Option<Command> {
                 return None;
             }
         },
+        FilterMode::Text => modal
+            .parse_text_filter()
+            .map(|(op, value)| ColumnFilter::Text(TextFilter { op, value })),
         FilterMode::Values => {
             if modal.is_numeric_col
                 && let Some((op, num_str)) = NumericOp::from_str_prefix(&modal.search_query)
@@ -1183,19 +1377,34 @@ mod tests {
     }
 
     #[test]
-    fn other_table_views_filter_the_loaded_rows_only() {
+    fn table_view_partition_fetches_scoped_values_while_custom_sql_uses_loaded_rows() {
         let mut app = table_grid_app();
         if let Screen::Actions(a) = &mut app.screen {
             a.selected = crate::app::Action::TableView.index();
+            if let Some(ref mut r) = a.results {
+                r.filters = vec![("month(orderdate)".to_string(), "12".to_string())];
+            }
         }
-        assert!(
-            open_filter_modal(&mut app).is_none(),
-            "no table-wide fetch outside the All Table View"
-        );
+        let cmd = open_filter_modal(&mut app);
+        assert!(matches!(
+            cmd,
+            Some(Command::FetchColumnValues { ref column, ref filters, .. })
+                if column == "status" && filters == &vec![("month(orderdate)".to_string(), "12".to_string())]
+        ));
         let m = app.filter_modal.as_ref().unwrap();
-        assert!(!m.loading);
-        assert!(!m.search_table);
-        assert_eq!(m.values, vec!["active", "inactive", "pending"]);
+        assert!(m.loading);
+        assert!(m.search_table);
+
+        // Custom SQL or non-paginated views filter loaded rows only.
+        app.filter_modal = None;
+        if let Screen::Actions(a) = &mut app.screen {
+            a.custom_sql = Some("SELECT * FROM users".to_string());
+        }
+        assert!(open_filter_modal(&mut app).is_none());
+        let m2 = app.filter_modal.as_ref().unwrap();
+        assert!(!m2.loading);
+        assert!(!m2.search_table);
+        assert_eq!(m2.values, vec!["active", "inactive", "pending"]);
     }
 
     #[test]
@@ -1939,5 +2148,64 @@ mod tests {
         handle_filter_modal_key(&mut app, KeyEvent::from(KeyCode::Esc));
         assert!(app.filter_modal.is_none());
         assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn test_filter_modal_copy_in_numeric_and_values_search() {
+        let mut app = sample_app_with_results();
+        open_filter_modal(&mut app);
+
+        // Values search mode: Ctrl+C / Super+C copies search_query without appending 'c'
+        handle_filter_modal_key(&mut app, KeyEvent::from(KeyCode::Char('/')));
+        handle_filter_modal_key(&mut app, KeyEvent::from(KeyCode::Char('a')));
+        handle_filter_modal_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), crossterm::event::KeyModifiers::CONTROL),
+        );
+        assert_eq!(app.filter_modal.as_ref().unwrap().search_query, "a");
+        assert_eq!(
+            app.copied_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("a")
+        );
+
+        // Numeric mode: Super+C / Ctrl+C copies numeric_input without clearing it
+        app.copied_toast = None;
+        if let Some(ref mut m) = app.filter_modal {
+            m.mode = FilterMode::Numeric;
+            m.numeric_input = "42".to_string();
+        }
+        handle_filter_modal_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), crossterm::event::KeyModifiers::SUPER),
+        );
+        assert_eq!(app.filter_modal.as_ref().unwrap().numeric_input, "42");
+        assert_eq!(
+            app.copied_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("42")
+        );
+    }
+
+    #[test]
+    fn test_filter_modal_text_mode_switches_and_applies_full_dataset_sql() {
+        let mut app = table_grid_app();
+        open_filter_modal(&mut app);
+
+        // Tab switches string column from Values to Text mode
+        handle_filter_modal_key(&mut app, KeyEvent::from(KeyCode::Tab));
+        assert_eq!(app.filter_modal.as_ref().unwrap().mode, FilterMode::Text);
+
+        for ch in "pend".chars() {
+            handle_filter_modal_key(&mut app, KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.filter_modal.as_ref().unwrap().text_input, "pend");
+
+        let cmd = handle_filter_modal_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        let Some(Command::ExecuteQuery { query, .. }) = cmd else {
+            panic!("expected ExecuteQuery");
+        };
+        assert!(
+            query.contains("lower(CAST(\"status\" AS VARCHAR)) LIKE '%pend%'"),
+            "expected LIKE predicate in query: {query}"
+        );
     }
 }

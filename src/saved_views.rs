@@ -22,7 +22,9 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::app::{Action, ColumnFilter, NumericFilter, NumericOp, ResultsState, SortDirection};
+use crate::app::{
+    Action, ColumnFilter, NumericFilter, NumericOp, ResultsState, SortDirection, TextFilter, TextOp,
+};
 use crate::trino::queries;
 use crate::view_location::{PartitionStep, QuerySource, ViewLocation};
 
@@ -40,6 +42,10 @@ pub enum StoredColumnFilter {
         value: f64,
         raw_value: String,
     },
+    Text {
+        op: String,
+        value: String,
+    },
 }
 
 impl From<&ColumnFilter> for StoredColumnFilter {
@@ -54,6 +60,10 @@ impl From<&ColumnFilter> for StoredColumnFilter {
                 op: num.op.as_str().to_string(),
                 value: num.value,
                 raw_value: num.raw_value.clone(),
+            },
+            ColumnFilter::Text(tf) => StoredColumnFilter::Text {
+                op: tf.op.as_str().to_string(),
+                value: tf.value.clone(),
             },
         }
     }
@@ -83,6 +93,18 @@ impl StoredColumnFilter {
                     op: numeric_op,
                     value: *value,
                     raw_value: raw_value.clone(),
+                })
+            }
+            StoredColumnFilter::Text { op, value } => {
+                let text_op = match op.as_str() {
+                    "!~" => TextOp::NotContains,
+                    "=" => TextOp::Equals,
+                    "!=" | "<>" => TextOp::NotEquals,
+                    _ => TextOp::Contains,
+                };
+                ColumnFilter::Text(TextFilter {
+                    op: text_op,
+                    value: value.clone(),
                 })
             }
         }
@@ -723,6 +745,13 @@ mod tests {
         });
         let stored_num = StoredColumnFilter::from(&num_filter);
         assert_eq!(stored_num.to_column_filter(), num_filter);
+
+        let text_filter = ColumnFilter::Text(TextFilter {
+            op: TextOp::Contains,
+            value: "urgent".to_string(),
+        });
+        let stored_text = StoredColumnFilter::from(&text_filter);
+        assert_eq!(stored_text.to_column_filter(), text_filter);
     }
 
     #[test]

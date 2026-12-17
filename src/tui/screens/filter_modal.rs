@@ -19,7 +19,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Paragraph, ScrollbarOrientation, ScrollbarState},
 };
 
-use crate::app::{FilterModalState, FilterMode, NumericOp};
+use crate::app::{FilterModalState, FilterMode, NumericOp, TextOp};
 use crate::tui::screens::modal;
 use crate::tui::theme;
 
@@ -28,6 +28,7 @@ pub fn render(frame: &mut Frame, area: Rect, modal: &FilterModalState) {
 
     let title = match modal.mode {
         FilterMode::Numeric => format!(" Filter Column: {} (Numeric Filter) ", modal.column_name),
+        FilterMode::Text => format!(" Filter Column: {} (Text Filter) ", modal.column_name),
         FilterMode::Values if modal.loading => format!(
             " Filter Column: {} — loading all values… (Esc: cancel) ",
             modal.column_name
@@ -55,8 +56,162 @@ pub fn render(frame: &mut Frame, area: Rect, modal: &FilterModalState) {
 
     match modal.mode {
         FilterMode::Numeric => render_numeric_mode(frame, inner, modal),
+        FilterMode::Text => render_text_mode(frame, inner, modal),
         FilterMode::Values => render_values_mode(frame, inner, modal),
     }
+}
+
+fn render_text_mode(frame: &mut Frame, area: Rect, modal: &FilterModalState) {
+    let chunks = Layout::vertical([
+        Constraint::Length(1), // Tab row
+        Constraint::Length(1), // Spacer
+        Constraint::Length(2), // Operator selector bar
+        Constraint::Length(3), // Value input row
+        Constraint::Length(1), // SQL preview
+        Constraint::Length(1), // Matching statistics
+        Constraint::Min(0),    // Space
+        Constraint::Length(1), // Hint area
+    ])
+    .split(area);
+
+    let tab_area = chunks[0];
+    let op_area = chunks[2];
+    let val_area = chunks[3];
+    let preview_area = chunks[4];
+    let stats_area = chunks[5];
+    let hint_area = chunks[7];
+
+    let tab_line = Line::from(vec![
+        Span::styled(" [ 1: Distinct Values ] ", theme::muted_style()),
+        Span::styled(
+            " [● 2: Text Filter (~, !~, =, !=)] ",
+            theme::warning_bold_style(),
+        ),
+        Span::styled("  (Tab to switch)", theme::muted_style()),
+    ]);
+    frame.render_widget(Paragraph::new(tab_line), tab_area);
+
+    let mut op_spans = vec![Span::styled(" Operator:  ", theme::bold_text_style())];
+    for (idx, op) in TextOp::ALL.iter().enumerate() {
+        if idx > 0 {
+            op_spans.push(Span::raw("  "));
+        }
+        if *op == modal.text_op {
+            op_spans.push(Span::styled(
+                format!("▶[ {} ]◀", op.as_str()),
+                theme::selection_style(),
+            ));
+        } else {
+            op_spans.push(Span::styled(
+                format!("[ {} ]", op.as_str()),
+                theme::muted_style(),
+            ));
+        }
+    }
+    let op_line2 = Line::from(vec![
+        Span::styled(" Active:    ", theme::muted_style()),
+        Span::styled(modal.text_op.label(), theme::warning_bold_style()),
+        Span::styled("  (←/→ to change operator)", theme::muted_style()),
+    ]);
+    frame.render_widget(
+        Paragraph::new(vec![Line::from(op_spans), op_line2]),
+        op_area,
+    );
+
+    let val_block = Block::default()
+        .title(" Filter Text ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border_style(true));
+    let val_inner = val_block.inner(val_area);
+    frame.render_widget(val_block, val_area);
+
+    let val_line = if modal.text_input.is_empty() {
+        Line::from(vec![
+            Span::styled(
+                format!(" [ {} ] ", modal.text_op.as_str()),
+                theme::warning_bold_style(),
+            ),
+            Span::styled(
+                "Type text to match across the whole dataset (e.g. Clerk#0001)...",
+                theme::muted_style(),
+            ),
+            Span::styled("█", theme::warning_bold_style()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                format!(" [ {} ] ", modal.text_op.as_str()),
+                theme::warning_bold_style(),
+            ),
+            Span::styled(&modal.text_input, theme::bold_text_style()),
+            Span::styled("█", theme::warning_bold_style()),
+        ])
+    };
+    let scroll_x = val_line.width().saturating_sub(val_inner.width as usize) as u16;
+    frame.render_widget(Paragraph::new(val_line).scroll((0, scroll_x)), val_inner);
+
+    let preview_line = match modal.parse_text_filter() {
+        Some((op, val)) => {
+            let filter = crate::app::ColumnFilter::Text(crate::app::TextFilter { op, value: val });
+            let sql_pred =
+                crate::trino::queries::format_column_filter_predicate(&modal.column_name, &filter);
+            Line::from(vec![
+                Span::styled(" SQL Filter: ", theme::muted_style()),
+                Span::styled(sql_pred, theme::warning_bold_style()),
+            ])
+        }
+        None => Line::from(vec![
+            Span::styled(" SQL Filter: ", theme::muted_style()),
+            Span::styled(
+                "(no filter — shows all rows; press Enter to clear)",
+                theme::muted_style(),
+            ),
+        ]),
+    };
+    frame.render_widget(Paragraph::new(preview_line), preview_area);
+
+    if let Some((matching, total)) = modal.text_matching_count() {
+        let stats_line = Line::from(vec![
+            Span::styled(
+                if matching > 0 {
+                    " ✔ Loaded values: "
+                } else {
+                    " ℹ Loaded values: "
+                },
+                if matching > 0 {
+                    theme::success_bold_style()
+                } else {
+                    theme::info_style()
+                },
+            ),
+            Span::styled(
+                format!(
+                    "{matching} of {total} listed values match (Enter queries full dataset in Trino)"
+                ),
+                if matching > 0 {
+                    theme::success_style()
+                } else {
+                    theme::muted_style()
+                },
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(stats_line), stats_area);
+    }
+
+    let hint_line = Line::from(vec![
+        Span::styled(" [Enter] ", theme::bold_text_style()),
+        Span::styled("Apply  ", theme::muted_style()),
+        Span::styled(" [Tab] ", theme::bold_text_style()),
+        Span::styled("Values Tab  ", theme::muted_style()),
+        Span::styled(" [←/→] ", theme::bold_text_style()),
+        Span::styled("Operator  ", theme::muted_style()),
+        Span::styled(" [Ctrl+U] ", theme::bold_text_style()),
+        Span::styled("Clear  ", theme::muted_style()),
+        Span::styled(" [Esc] ", theme::bold_text_style()),
+        Span::styled("Cancel", theme::muted_style()),
+    ]);
+    frame.render_widget(Paragraph::new(hint_line), hint_area);
 }
 
 fn render_numeric_mode(frame: &mut Frame, area: Rect, modal: &FilterModalState) {
@@ -151,7 +306,8 @@ fn render_numeric_mode(frame: &mut Frame, area: Rect, modal: &FilterModalState) 
         spans.push(Span::styled("█", theme::warning_bold_style()));
         Line::from(spans)
     };
-    frame.render_widget(Paragraph::new(val_line), val_inner);
+    let scroll_x = val_line.width().saturating_sub(val_inner.width as usize) as u16;
+    frame.render_widget(Paragraph::new(val_line).scroll((0, scroll_x)), val_inner);
 
     // SQL Preview row
     let preview_line = if let Some(ref err) = modal.numeric_error {
@@ -227,36 +383,27 @@ fn render_numeric_mode(frame: &mut Frame, area: Rect, modal: &FilterModalState) 
 }
 
 fn render_values_mode(frame: &mut Frame, area: Rect, modal: &FilterModalState) {
-    let (tab_area, search_area, list_area, hint_area) = if modal.is_numeric_col {
-        let chunks = Layout::vertical([
-            Constraint::Length(1), // Tab header
-            Constraint::Length(3), // Dedicated search box
-            Constraint::Min(0),    // Values list
-            Constraint::Length(1), // Hint area
-        ])
-        .split(area);
-        (Some(chunks[0]), chunks[1], chunks[2], chunks[3])
-    } else {
-        let chunks = Layout::vertical([
-            Constraint::Length(3), // Dedicated search box
-            Constraint::Min(0),    // Values list
-            Constraint::Length(1), // Hint area
-        ])
-        .split(area);
-        (None, chunks[0], chunks[1], chunks[2])
-    };
+    let chunks = Layout::vertical([
+        Constraint::Length(1), // Tab header
+        Constraint::Length(3), // Dedicated search box
+        Constraint::Min(0),    // Values list
+        Constraint::Length(1), // Hint area
+    ])
+    .split(area);
+    let (tab_area, search_area, list_area, hint_area) =
+        (chunks[0], chunks[1], chunks[2], chunks[3]);
 
-    if let Some(t_area) = tab_area {
-        let tab_line = Line::from(vec![
-            Span::styled(" [● 1: Distinct Values] ", theme::warning_bold_style()),
-            Span::styled(
-                " [ 2: Numeric Comparator (<, <=, >, >=, =) ] ",
-                theme::muted_style(),
-            ),
-            Span::styled("  (Tab to switch)", theme::muted_style()),
-        ]);
-        frame.render_widget(Paragraph::new(tab_line), t_area);
-    }
+    let second_tab = if modal.is_numeric_col {
+        " [ 2: Numeric Comparator (<, <=, >, >=, =) ] "
+    } else {
+        " [ 2: Text Filter (~, !~, =, !=) ] "
+    };
+    let tab_line = Line::from(vec![
+        Span::styled(" [● 1: Distinct Values] ", theme::warning_bold_style()),
+        Span::styled(second_tab, theme::muted_style()),
+        Span::styled("  (Tab to switch)", theme::muted_style()),
+    ]);
+    frame.render_widget(Paragraph::new(tab_line), tab_area);
 
     let search_title = if modal.is_searching {
         " Search [/] [Typing — Enter/Esc to finish] "
@@ -389,27 +536,19 @@ fn render_values_mode(frame: &mut Frame, area: Rect, modal: &FilterModalState) {
                 theme::muted_style(),
             ),
         ])
-    } else if modal.is_numeric_col {
+    } else {
+        let second_tab_hint = if modal.is_numeric_col {
+            "Numeric Tab  "
+        } else {
+            "Text Tab  "
+        };
         Line::from(vec![
             Span::styled(" [Space] ", theme::bold_text_style()),
             Span::styled("Toggle  ", theme::muted_style()),
             Span::styled(" [a] ", theme::bold_text_style()),
             Span::styled("All/None  ", theme::muted_style()),
             Span::styled(" [Tab] ", theme::bold_text_style()),
-            Span::styled("Numeric Tab  ", theme::muted_style()),
-            Span::styled(" [/] ", theme::bold_text_style()),
-            Span::styled("Search  ", theme::muted_style()),
-            Span::styled(" [Enter] ", theme::bold_text_style()),
-            Span::styled("Apply  ", theme::muted_style()),
-            Span::styled(" [Esc] ", theme::bold_text_style()),
-            Span::styled("Cancel", theme::muted_style()),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(" [Space] ", theme::bold_text_style()),
-            Span::styled("Toggle  ", theme::muted_style()),
-            Span::styled(" [a] ", theme::bold_text_style()),
-            Span::styled("All/None  ", theme::muted_style()),
+            Span::styled(second_tab_hint, theme::muted_style()),
             Span::styled(" [/] ", theme::bold_text_style()),
             Span::styled("Search  ", theme::muted_style()),
             Span::styled(" [Enter] ", theme::bold_text_style()),
@@ -450,6 +589,8 @@ mod tests {
             numeric_focus: NumericFocus::Value,
             numeric_error: None,
             last_op_char: None,
+            text_op: TextOp::Contains,
+            text_input: String::new(),
             loading: false,
             note: None,
             search_table: false,
@@ -478,6 +619,8 @@ mod tests {
             numeric_focus: NumericFocus::Value,
             numeric_error: None,
             last_op_char: None,
+            text_op: TextOp::Contains,
+            text_input: String::new(),
             loading: false,
             note: None,
             search_table: false,

@@ -131,6 +131,9 @@ fn render_results_count_spans(
             crate::app::ColumnFilter::Numeric(num) => {
                 all_filter_strs.push(format!("{c} {} {}", num.op.as_str(), num.raw_value));
             }
+            crate::app::ColumnFilter::Text(tf) => {
+                all_filter_strs.push(format!("{c} {} '{}'", tf.op.as_str(), tf.value));
+            }
             crate::app::ColumnFilter::Values(vals) => {
                 let mut sorted_vals: Vec<_> = vals.iter().cloned().collect();
                 sorted_vals.sort();

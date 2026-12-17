@@ -1029,6 +1029,33 @@ pub fn format_column_filter_predicate_with_overrides(
         ColumnFilter::Values(selected_values) => {
             format_column_filter_values_predicate_with_ref(&col_ref, selected_values, ty)
         }
+        ColumnFilter::Text(tf) => {
+            let trimmed = tf.value.trim();
+            match tf.op {
+                crate::app::TextOp::Contains => format!(
+                    "lower(CAST({col_ref} AS VARCHAR)) LIKE '%{}%' ESCAPE '\\'",
+                    like_pattern_body(trimmed)
+                ),
+                crate::app::TextOp::NotContains => format!(
+                    "coalesce(lower(CAST({col_ref} AS VARCHAR)), '') NOT LIKE '%{}%' ESCAPE '\\'",
+                    like_pattern_body(trimmed)
+                ),
+                crate::app::TextOp::Equals => {
+                    if trimmed.eq_ignore_ascii_case("null") {
+                        format!("{col_ref} IS NULL")
+                    } else {
+                        format!("{col_ref} = {}", sql_literal(trimmed, ty))
+                    }
+                }
+                crate::app::TextOp::NotEquals => {
+                    if trimmed.eq_ignore_ascii_case("null") {
+                        format!("{col_ref} IS NOT NULL")
+                    } else {
+                        format!("{col_ref} <> {}", sql_literal(trimmed, ty))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1313,6 +1340,14 @@ pub fn build_query_with_all_filters_and_overrides(
                     filter,
                     expr_overrides,
                     None,
+                ));
+            }
+            ColumnFilter::Text(_) => {
+                predicates.push(format_column_filter_predicate_with_overrides(
+                    col,
+                    filter,
+                    expr_overrides,
+                    types.and_then(|t| t.get(col)),
                 ));
             }
         }
@@ -2208,6 +2243,25 @@ mod tests {
         assert_eq!(
             format_column_filter_predicate("amount", &gt),
             "\"amount\" > 0"
+        );
+
+        use crate::app::{TextFilter, TextOp};
+        let contains = ColumnFilter::Text(TextFilter {
+            op: TextOp::Contains,
+            value: "50%_a'b".to_string(),
+        });
+        assert_eq!(
+            format_column_filter_predicate("comment", &contains),
+            "lower(CAST(\"comment\" AS VARCHAR)) LIKE '%50\\%\\_a''b%' ESCAPE '\\'"
+        );
+
+        let eq_text = ColumnFilter::Text(TextFilter {
+            op: TextOp::Equals,
+            value: "Clerk#0001".to_string(),
+        });
+        assert_eq!(
+            format_column_filter_predicate("clerk", &eq_text),
+            "\"clerk\" = 'Clerk#0001'"
         );
 
         let gte = ColumnFilter::Numeric(NumericFilter {
