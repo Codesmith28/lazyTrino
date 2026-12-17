@@ -2518,7 +2518,7 @@ mod tests {
             r.query_editor.set_internal_clipboard();
         }
 
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((100, 30));
+        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
         let (qx, qy, _, _, _) = query_bar_layout(&app, term_w, term_h).expect("query bar layout");
         // Editor text starts at qx + 1 (border) + 7 (" SQL > ")
         let text_x = qx + 8;
@@ -2608,7 +2608,7 @@ mod tests {
             ..Default::default()
         });
 
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((100, 30));
+        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
         let (qx, qy, qw, qh, _) = query_bar_layout(&app, term_w, term_h).expect("query bar layout");
         let border_y = qy + qh - 1;
         let drag_x = qx + qw / 2;
@@ -2662,7 +2662,7 @@ mod tests {
             ..Default::default()
         });
 
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((100, 30));
+        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
         let (qx, qy, _, _, _) = query_bar_layout(&app, term_w, term_h).expect("query bar layout");
         handle_mouse_sync(
             &mut app,
@@ -2703,7 +2703,7 @@ mod tests {
             ..Default::default()
         });
 
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((100, 30));
+        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
         let (qx, qy, _, qh, _) = query_bar_layout(&app, term_w, term_h).expect("query bar layout");
 
         // Wheel down inside query bar scrolls the query editor, not the results table.
