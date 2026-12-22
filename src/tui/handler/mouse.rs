@@ -1592,7 +1592,7 @@ mod tests {
         let mut app = sample_app();
         let term_height = crossterm::terminal::size().unwrap_or((80, 24)).1;
         let bottom_panel_height = app.bottom_panel_height_clamped(term_height);
-    let bottom_y = term_height.saturating_sub(bottom_panel_height);
+        let bottom_y = term_height.saturating_sub(bottom_panel_height);
 
         app.add_query_log("SELECT 1".to_string());
         app.add_query_log("SELECT 2".to_string());
