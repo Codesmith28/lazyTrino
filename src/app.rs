@@ -1537,7 +1537,10 @@ pub struct App {
     pub control_panel_split_pct: u16,
     /// Extra rows added to (or subtracted from) the query bar height, clamped to `-2..=12`.
     pub query_bar_extra_rows: i16,
+    /// Height of the bottom panel (query inspector + 1-row footer), default 7.
+    pub bottom_panel_height: u16,
     pub is_dragging_resizer: bool,
+    pub is_dragging_bottom_resizer: bool,
     pub is_dragging_query_select: bool,
     pub is_dragging_h_scrollbar: bool,
     /// First visible line of the Executed Queries pane (0 = newest at top).
@@ -1617,6 +1620,13 @@ impl App {
         self.query_bar_extra_rows = rows.clamp(-2, 12);
     }
 
+    /// Returns the bottom panel height (inspector + 1-row footer) clamped to a
+    /// sensible range for the given terminal height.
+    pub fn bottom_panel_height_clamped(&self, term_height: u16) -> u16 {
+        let max_h = (term_height / 2).max(4);
+        self.bottom_panel_height.clamp(4, max_h)
+    }
+
     pub fn new(config: ConnectionConfig, auto_connect: bool) -> Self {
         Self {
             screen: Screen::Connect(ConnectState {
@@ -1655,7 +1665,9 @@ impl App {
             actions_panel_pct: 18,
             control_panel_split_pct: 40,
             query_bar_extra_rows: 0,
+            bottom_panel_height: 7,
             is_dragging_resizer: false,
+            is_dragging_bottom_resizer: false,
             is_dragging_query_select: false,
             is_dragging_h_scrollbar: false,
             query_inspector_scroll: 0,

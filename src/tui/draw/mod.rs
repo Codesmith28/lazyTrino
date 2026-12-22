@@ -40,8 +40,11 @@ pub(in crate::tui) fn ui(frame: &mut Frame, app: &App) {
 
     let is_in_table = matches!(effective_screen, Screen::Actions(_));
 
-    let outer_chunks =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(7)]).split(frame.area());
+    let outer_chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(app.bottom_panel_height_clamped(frame.area().height)),
+    ])
+    .split(frame.area());
     let bottom_chunks =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(outer_chunks[1]);
 

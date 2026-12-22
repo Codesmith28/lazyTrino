@@ -99,7 +99,8 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
         return None;
     }
 
-    let bottom_y = term_height.saturating_sub(7);
+    let bottom_panel_height = app.bottom_panel_height_clamped(term_height);
+    let bottom_y = term_height.saturating_sub(bottom_panel_height);
     let is_in_table = matches!(app.screen, Screen::Actions(_));
     // Only the Actions screen has a pane divider; the Connect / Catalog /
     // Schema / Table screens are full width.
@@ -125,6 +126,7 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
                 if on_query_bottom_border {
                     QUERY_BORDER_DRAG.set(Some((mouse.row, app.query_bar_extra_rows)));
                     app.is_dragging_resizer = false;
+                    app.is_dragging_bottom_resizer = false;
                     app.is_dragging_query_select = false;
                     app.is_selecting_text = false;
                     app.mouse_selection_anchor = None;
@@ -168,6 +170,18 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
 
             // A new mouse gesture supersedes any keyboard row selection.
             app.line_selection = None;
+
+            if mouse.row == bottom_y {
+                app.is_dragging_bottom_resizer = true;
+                app.is_dragging_resizer = false;
+                app.is_dragging_query_select = false;
+                app.is_selecting_text = false;
+                app.mouse_selection_anchor = None;
+                app.mouse_selection_current = None;
+                return None;
+            }
+            app.is_dragging_bottom_resizer = false;
+
             app.mouse_selection_anchor = Some((mouse.column, mouse.row));
             app.mouse_selection_current = Some((mouse.column, mouse.row));
             app.is_selecting_text = false;
@@ -298,6 +312,7 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
                             &a.query_buffer,
                             matches!(app.mode, Mode::QueryInput),
                             app.query_bar_extra_rows,
+                            bottom_panel_height,
                             dd,
                             false,
                             term_width,
@@ -359,6 +374,7 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
                 && let Some(ref mut res) = a.results
                 && !app.is_dragging_h_scrollbar
                 && !app.is_dragging_resizer
+                && !app.is_dragging_bottom_resizer
                 && !app.is_dragging_query_select
                 && let Some((row_idx, col_idx)) =
                     crate::tui::screens::results::hit_test_cell(res, inner, mouse.column, mouse.row)
@@ -387,6 +403,11 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
                 app.set_query_bar_extra_rows(start_extra.saturating_add(delta));
                 return None;
             }
+            if app.is_dragging_bottom_resizer {
+                app.bottom_panel_height = term_height.saturating_sub(mouse.row);
+                app.bottom_panel_height = app.bottom_panel_height_clamped(term_height);
+                return None;
+            }
             if app.is_dragging_resizer {
                 let pct = ((mouse.column as u32 * 100) / term_width as u32) as u16;
                 if is_in_table {
@@ -411,6 +432,10 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
         }
         MouseEventKind::Up(MouseButton::Left) => {
             if QUERY_BORDER_DRAG.take().is_some() {
+                return None;
+            }
+            if app.is_dragging_bottom_resizer {
+                app.is_dragging_bottom_resizer = false;
                 return None;
             }
             let was_dragging_resizer = app.is_dragging_resizer;
@@ -479,6 +504,7 @@ pub fn handle_mouse_sync(app: &mut App, mouse: MouseEvent) -> Option<Command> {
                         &a.query_buffer,
                         matches!(app.mode, Mode::QueryInput),
                         app.query_bar_extra_rows,
+                        bottom_panel_height,
                         dd,
                         false,
                         term_width,
@@ -752,7 +778,8 @@ pub(crate) fn phase1_list_inner_rect(app: &App, term_width: u16, term_height: u1
     if !is_phase1 {
         return None;
     }
-    let bottom_y = term_height.saturating_sub(7);
+    let bottom_panel_height = app.bottom_panel_height_clamped(term_height);
+    let bottom_y = term_height.saturating_sub(bottom_panel_height);
     let list_width = term_width;
     let inner_w = list_width.saturating_sub(2).max(1) as usize;
     let search_active = matches!(app.mode, Mode::Search) && !matches!(app.screen, Screen::Help);
@@ -825,6 +852,7 @@ pub(crate) fn drilldown_list_inner_rect(
     query_buffer: &str,
     query_active: bool,
     query_bar_extra_rows: i16,
+    bottom_panel_height: u16,
     dd: &DrillDownState,
     has_results: bool,
     term_width: u16,
@@ -833,7 +861,7 @@ pub(crate) fn drilldown_list_inner_rect(
     if has_results {
         return None;
     }
-    let bottom_y = term_height.saturating_sub(7);
+    let bottom_y = term_height.saturating_sub(bottom_panel_height);
     let menu_pct = actions_panel_pct.clamp(10, 60);
     let menu_width = ((term_width as u32 * menu_pct as u32) / 100) as u16;
     let preview_x = menu_width;
@@ -884,6 +912,7 @@ pub(crate) fn drilldown_hit_test(
     query_buffer: &str,
     query_active: bool,
     query_bar_extra_rows: i16,
+    bottom_panel_height: u16,
     dd: &DrillDownState,
     has_results: bool,
     term_width: u16,
@@ -896,6 +925,7 @@ pub(crate) fn drilldown_hit_test(
         query_buffer,
         query_active,
         query_bar_extra_rows,
+        bottom_panel_height,
         dd,
         has_results,
         term_width,
@@ -928,7 +958,8 @@ pub(crate) fn drilldown_hit_test(
 }
 
 pub fn results_table_inner_rect(app: &App, term_width: u16, term_height: u16) -> Option<Rect> {
-    let bottom_y = term_height.saturating_sub(7);
+    let bottom_panel_height = app.bottom_panel_height_clamped(term_height);
+    let bottom_y = term_height.saturating_sub(bottom_panel_height);
     if bottom_y == 0 {
         return None;
     }
@@ -997,7 +1028,8 @@ fn extract_structured_text(app: &App, anchor: (u16, u16), current: (u16, u16)) -
         return String::new();
     }
 
-    let bottom_y = term_height.saturating_sub(7);
+    let bottom_panel_height = app.bottom_panel_height_clamped(term_height);
+    let bottom_y = term_height.saturating_sub(bottom_panel_height);
 
     let start_row = anchor.1.min(current.1);
     let end_row = anchor.1.max(current.1);
@@ -1559,7 +1591,8 @@ mod tests {
     fn test_extract_selected_text_query_inspector() {
         let mut app = sample_app();
         let term_height = crossterm::terminal::size().unwrap_or((80, 24)).1;
-        let bottom_y = term_height.saturating_sub(7);
+        let bottom_panel_height = app.bottom_panel_height_clamped(term_height);
+    let bottom_y = term_height.saturating_sub(bottom_panel_height);
 
         app.add_query_log("SELECT 1".to_string());
         app.add_query_log("SELECT 2".to_string());
@@ -2760,5 +2793,79 @@ mod tests {
         let res = s.results.as_ref().unwrap();
         assert_eq!(res.query_editor.scroll_info().0, 0);
         assert_eq!(res.scroll_v.get(), 3);
+    }
+
+    #[test]
+    fn dragging_bottom_panel_border_resizes_and_clamps() {
+        let mut app = sample_app();
+        let (_term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let default_h = app.bottom_panel_height_clamped(term_h);
+        let bottom_y = term_h.saturating_sub(default_h);
+        let max_h = (term_h / 2).max(4);
+
+        assert_eq!(app.bottom_panel_height, 7);
+        assert!(!app.is_dragging_bottom_resizer);
+
+        // Down on the bottom panel top border starts dragging without changing height.
+        handle_mouse_sync(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row: bottom_y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(app.is_dragging_bottom_resizer);
+        assert_eq!(app.bottom_panel_height, 7);
+
+        // Drag up grows the bottom panel (e.g., 3 rows taller, clamped to max_h).
+        handle_mouse_sync(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 10,
+                row: bottom_y.saturating_sub(3),
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.bottom_panel_height, (default_h + 3).min(max_h));
+
+        // Drag past top clamps to max_h.
+        handle_mouse_sync(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 10,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.bottom_panel_height, max_h);
+
+        // Drag near bottom clamps to min 4.
+        handle_mouse_sync(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 10,
+                row: term_h.saturating_sub(1),
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.bottom_panel_height, 4);
+
+        // MouseUp clears the drag flag without changing height.
+        handle_mouse_sync(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 10,
+                row: term_h.saturating_sub(1),
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(!app.is_dragging_bottom_resizer);
+        assert_eq!(app.bottom_panel_height, 4);
     }
 }

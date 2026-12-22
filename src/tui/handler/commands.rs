@@ -285,7 +285,6 @@ fn spawn_partition_count_task(
     filters: Vec<(String, String)>,
     recovery_ctx: SplitRecoveryContext,
 ) {
-    app.abort_partition_count();
     let count_query =
         queries::filtered_count(&catalog, &schema, &table, &filters, &recovery_ctx.types);
     let count_log_id = app.add_query_log(count_query.clone());
@@ -1945,15 +1944,13 @@ pub fn handle_async_result(app: &mut App, result: AsyncResult) -> Option<Command
             filters,
             result,
         } => {
-            if log_id < app.min_valid_log_id
-                || app
-                    .active_partition_count_log_id
-                    .is_some_and(|active_id| active_id != log_id)
-            {
+            if log_id < app.min_valid_log_id {
                 return None;
             }
-            app.active_partition_count_abort = None;
-            app.active_partition_count_log_id = None;
+            if app.active_partition_count_log_id == Some(log_id) {
+                app.active_partition_count_abort = None;
+                app.active_partition_count_log_id = None;
+            }
             match result {
                 Ok(results) => {
                     app.complete_query_log_success(log_id, results.duration_ms, 1);
