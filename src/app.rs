@@ -309,44 +309,9 @@ pub enum VimMode {
     Visual,
 }
 
-/// Vim state of the query panel: pending count/operator/prefix, undo
-/// history and the unnamed register.
-#[derive(Clone, Debug, Default)]
-pub struct QueryVim {
-    pub mode: VimMode,
-    pub count: Option<usize>,
-    pub op_count: Option<usize>,
-    pub op: Option<char>,
-    pub pending: Option<char>,
-    pub last_find: Option<(char, char)>,
-    pub undo: Vec<(String, usize)>,
-    pub redo: Vec<(String, usize)>,
-    pub register: String,
-    /// True once the current insert session has pushed its undo snapshot.
-    pub insert_dirty: bool,
-}
-
-impl QueryVim {
-    pub fn clear_pending(&mut self) {
-        self.count = None;
-        self.op_count = None;
-        self.op = None;
-        self.pending = None;
-    }
-
-    /// Back to a fresh `Insert` session (panel opened or closed).
-    pub fn reset(&mut self) {
-        self.mode = VimMode::Insert;
-        self.clear_pending();
-        self.insert_dirty = false;
-        self.undo.clear();
-        self.redo.clear();
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct ResultsState {
-    pub vim: QueryVim,
+    pub query_editor: crate::tui::handler::query_editor::QueryEditor,
     pub query_buffer: String,
     pub query_cursor: usize,
     pub columns: Vec<String>,
@@ -376,7 +341,6 @@ pub struct ResultsState {
     pub is_fetching_next_page: bool,
     pub has_more_rows: bool,
     pub invalid_query_error: Option<String>,
-    pub selection_anchor: Option<usize>,
     /// Partition predicates (`col`, `value`) baked into this view's query,
     /// e.g. when viewing leaf-level records reached via partition
     /// drill-down. Empty for ordinary (non-drill-down) queries. Threaded
@@ -553,50 +517,12 @@ impl ResultsState {
             .unwrap_or(0)
     }
 
-    pub fn selection_range(&self) -> Option<(usize, usize)> {
-        if self.vim.mode == VimMode::Visual
-            && let Some(anchor) = self.selection_anchor
-        {
-            // Vim's visual selection is inclusive of the character under the cursor.
-            let start = anchor.min(self.query_cursor).min(self.query_buffer.len());
-            let last = anchor.max(self.query_cursor).min(self.query_buffer.len());
-            let mut end = (last + 1).min(self.query_buffer.len());
-            while end < self.query_buffer.len() && !self.query_buffer.is_char_boundary(end) {
-                end += 1;
-            }
-            return (start < end).then_some((start, end));
-        }
-        if let Some(anchor) = self.selection_anchor
-            && anchor != self.query_cursor
-        {
-            let start = anchor.min(self.query_cursor);
-            let end = anchor.max(self.query_cursor);
-            return Some((start, end));
-        }
-        None
-    }
-
-    pub fn delete_selection(&mut self) -> bool {
-        if let Some((start, end)) = self.selection_range() {
-            let start = start.min(self.query_buffer.len());
-            let end = end.min(self.query_buffer.len());
-            if start < end {
-                self.query_buffer.drain(start..end);
-                self.query_cursor = start;
-                self.selection_anchor = None;
-                return true;
-            }
-        }
-        false
+    pub fn has_query_selection(&self) -> bool {
+        self.query_editor.has_selection()
     }
 
     pub fn clear_selection(&mut self) {
-        self.selection_anchor = None;
-    }
-
-    pub fn select_all(&mut self) {
-        self.selection_anchor = Some(0);
-        self.query_cursor = self.query_buffer.len();
+        self.query_editor.clear_selection();
     }
 
     /// Scrolls inside the selected row when it is taller than the viewport.
@@ -1092,10 +1018,64 @@ pub struct NumericFilter {
     pub raw_value: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextOp {
+    #[default]
+    Contains,
+    NotContains,
+    Equals,
+    NotEquals,
+}
+
+impl TextOp {
+    pub const ALL: [TextOp; 4] = [
+        TextOp::Contains,
+        TextOp::NotContains,
+        TextOp::Equals,
+        TextOp::NotEquals,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TextOp::Contains => "~",
+            TextOp::NotContains => "!~",
+            TextOp::Equals => "=",
+            TextOp::NotEquals => "!=",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            TextOp::Contains => "Contains (LIKE)",
+            TextOp::NotContains => "Does not contain (NOT LIKE)",
+            TextOp::Equals => "Equals (=)",
+            TextOp::NotEquals => "Not equal (!=)",
+        }
+    }
+
+    pub fn matches(&self, cell_value: &str, target: &str) -> bool {
+        let cell_lower = cell_value.to_lowercase();
+        let target_lower = target.to_lowercase();
+        match self {
+            TextOp::Contains => cell_lower.contains(&target_lower),
+            TextOp::NotContains => !cell_lower.contains(&target_lower),
+            TextOp::Equals => cell_value.trim() == target.trim(),
+            TextOp::NotEquals => cell_value.trim() != target.trim(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextFilter {
+    pub op: TextOp,
+    pub value: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ColumnFilter {
     Values(HashSet<String>),
     Numeric(NumericFilter),
+    Text(TextFilter),
 }
 
 impl From<HashSet<String>> for ColumnFilter {
@@ -1119,6 +1099,7 @@ impl ColumnFilter {
                     false
                 }
             }
+            ColumnFilter::Text(tf) => tf.op.matches(cell_value, &tf.value),
         }
     }
 }
@@ -1127,6 +1108,7 @@ impl ColumnFilter {
 pub enum FilterMode {
     Values,
     Numeric,
+    Text,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1154,13 +1136,15 @@ pub struct FilterModalState {
     pub numeric_focus: NumericFocus,
     pub numeric_error: Option<String>,
     pub last_op_char: Option<char>,
+    pub text_op: TextOp,
+    pub text_input: String,
     /// The full value list is still being fetched from Trino.
     pub loading: bool,
     /// Shown beside the title: the list was cut off, or the fetch failed.
     pub note: Option<String>,
-    /// The grid is the All Table View: when the value list was cut off,
-    /// Enter in the search box also searches the whole table in Trino. Every
-    /// other grid searches only the rows it has loaded.
+    /// The grid is a paginated table/partition view: when the value list was
+    /// cut off, Enter in the search box searches the table/partition in Trino.
+    /// Non-paginated or custom-SQL grids search only loaded rows.
     pub search_table: bool,
 }
 
@@ -1236,6 +1220,26 @@ impl FilterModalState {
         } else {
             None
         }
+    }
+
+    pub fn parse_text_filter(&self) -> Option<(TextOp, String)> {
+        let trimmed = self.text_input.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some((self.text_op, trimmed.to_string()))
+        }
+    }
+
+    pub fn text_matching_count(&self) -> Option<(usize, usize)> {
+        let (op, target) = self.parse_text_filter()?;
+        let total = self.values.len();
+        let matching = self
+            .values
+            .iter()
+            .filter(|v| op.matches(v, &target))
+            .count();
+        Some((matching, total))
     }
 }
 
@@ -1496,13 +1500,19 @@ impl Action {
 
 pub struct App {
     pub screen: Screen,
+    /// Previous screen saved while `Screen::Help` overlay is open, restored on close.
     pub prev_screen: Option<Box<Screen>>,
+    /// Screens pushed before jumping straight from Phase 1 Search into `Screen::Actions`,
+    /// popped by `go_back` so `Esc`/`Backspace`/`h` returns to the originating browser screen.
+    pub navigation_stack: Vec<Screen>,
     pub mode: Mode,
     pub should_quit: bool,
     pub number_buffer: String,
     pub search_query: String,
     /// Pane the current `search_query` was typed in; see `sync_search_scope`.
     pub search_pane: Option<String>,
+    /// True after `Ctrl+A` / `Super+A` in `Mode::Search` until edited or cleared.
+    pub search_all_selected: bool,
     pub loading: bool,
     pub trino_client: Option<TrinoClient>,
     pub config: ConnectionConfig,
@@ -1525,7 +1535,12 @@ pub struct App {
     pub main_panel_pct: u16,
     pub actions_panel_pct: u16,
     pub control_panel_split_pct: u16,
+    /// Extra rows added to (or subtracted from) the query bar height, clamped to `-2..=12`.
+    pub query_bar_extra_rows: i16,
+    /// Height of the bottom panel (query inspector + 1-row footer), default 7.
+    pub bottom_panel_height: u16,
     pub is_dragging_resizer: bool,
+    pub is_dragging_bottom_resizer: bool,
     pub is_dragging_query_select: bool,
     pub is_dragging_h_scrollbar: bool,
     /// First visible line of the Executed Queries pane (0 = newest at top).
@@ -1574,9 +1589,44 @@ pub struct App {
     /// Columns per `(catalog, schema, table)` discovered to fail with Trino's
     /// Parquet schema-drift error, normalized to lowercase for matching.
     pub broken_parquet_columns: HashMap<(String, String, String), HashSet<String>>,
+    /// Abort handle for the currently in-flight `ExecuteQuery` task.
+    pub active_query_abort: Option<tokio::task::AbortHandle>,
+    /// Abort handle for the currently in-flight `FetchNextPage` task.
+    pub active_next_page_abort: Option<tokio::task::AbortHandle>,
+    /// Abort handle for the currently in-flight `spawn_partition_count_task`.
+    pub active_partition_count_abort: Option<tokio::task::AbortHandle>,
+    /// Query log ID of the latest dispatched `ExecuteQuery`, used to drop stale responses.
+    pub active_query_log_id: Option<usize>,
+    /// Query log ID of the latest dispatched `FetchNextPage`, used to drop stale responses.
+    pub active_next_page_log_id: Option<usize>,
+    /// Query log ID of the latest dispatched `spawn_partition_count_task`, used to drop stale responses.
+    pub active_partition_count_log_id: Option<usize>,
+    /// Any async query result with `log_id < min_valid_log_id` was superseded by
+    /// `abort_active_queries` and must be ignored.
+    pub min_valid_log_id: usize,
 }
 
 impl App {
+    /// Adjusts `query_bar_extra_rows` by `delta`, clamping to `-2..=12`.
+    pub fn adjust_query_bar_rows(&mut self, delta: i16) {
+        self.query_bar_extra_rows = self
+            .query_bar_extra_rows
+            .saturating_add(delta)
+            .clamp(-2, 12);
+    }
+
+    /// Sets `query_bar_extra_rows`, clamping to `-2..=12`.
+    pub fn set_query_bar_extra_rows(&mut self, rows: i16) {
+        self.query_bar_extra_rows = rows.clamp(-2, 12);
+    }
+
+    /// Returns the bottom panel height (inspector + 1-row footer) clamped to a
+    /// sensible range for the given terminal height.
+    pub fn bottom_panel_height_clamped(&self, term_height: u16) -> u16 {
+        let max_h = (term_height / 2).max(4);
+        self.bottom_panel_height.clamp(4, max_h)
+    }
+
     pub fn new(config: ConnectionConfig, auto_connect: bool) -> Self {
         Self {
             screen: Screen::Connect(ConnectState {
@@ -1588,11 +1638,13 @@ impl App {
                 error: None,
             }),
             prev_screen: None,
+            navigation_stack: Vec::new(),
             mode: Mode::Normal,
             should_quit: false,
             number_buffer: String::new(),
             search_query: String::new(),
             search_pane: None,
+            search_all_selected: false,
             loading: false,
             trino_client: None,
             config,
@@ -1612,7 +1664,10 @@ impl App {
             main_panel_pct: 60,
             actions_panel_pct: 18,
             control_panel_split_pct: 40,
+            query_bar_extra_rows: 0,
+            bottom_panel_height: 7,
             is_dragging_resizer: false,
+            is_dragging_bottom_resizer: false,
             is_dragging_query_select: false,
             is_dragging_h_scrollbar: false,
             query_inspector_scroll: 0,
@@ -1645,13 +1700,54 @@ impl App {
             last_selected_action: HashMap::new(),
             cached_action_states: HashMap::new(),
             broken_parquet_columns: HashMap::new(),
+            active_query_abort: None,
+            active_next_page_abort: None,
+            active_partition_count_abort: None,
+            active_query_log_id: None,
+            active_next_page_log_id: None,
+            active_partition_count_log_id: None,
+            min_valid_log_id: 0,
         }
+    }
+
+    /// Aborts any in-flight `ExecuteQuery`, `FetchNextPage`, and partition count
+    /// background tasks so their `TrinoClient::run` `CancelGuard`s send `DELETE`
+    /// to Trino immediately, and advances `min_valid_log_id` so late responses
+    /// are ignored.
+    pub fn abort_active_queries(&mut self) {
+        if let Some(handle) = self.active_query_abort.take() {
+            handle.abort();
+        }
+        self.abort_next_page();
+        self.abort_partition_count();
+        self.active_query_log_id = None;
+        self.min_valid_log_id = self.query_logs.last().map(|e| e.id + 1).unwrap_or(0);
+        self.loading = false;
+    }
+
+    /// Aborts any in-flight `FetchNextPage` task and clears its expected log ID.
+    pub fn abort_next_page(&mut self) {
+        if let Some(handle) = self.active_next_page_abort.take() {
+            handle.abort();
+        }
+        self.active_next_page_log_id = None;
+    }
+
+    /// Aborts any in-flight `spawn_partition_count_task` and clears its expected log ID.
+    pub fn abort_partition_count(&mut self) {
+        if let Some(handle) = self.active_partition_count_abort.take() {
+            handle.abort();
+        }
+        self.active_partition_count_log_id = None;
     }
 
     /// Returns the explicit safe column list for `(catalog, schema, table)`
     /// when Parquet schema-drift columns have been discovered on that table,
     /// or an empty list (meaning `SELECT *`) otherwise.
     pub fn safe_columns_for_table(&self, catalog: &str, schema: &str, table: &str) -> Vec<String> {
+        if table.is_empty() {
+            return Vec::new();
+        }
         let matches_active_table = matches!(
             &self.screen,
             Screen::Actions(a)
@@ -1771,6 +1867,7 @@ impl App {
     pub fn sync_search_scope(&mut self) {
         if self.search_query.is_empty() {
             self.search_pane = None;
+            self.search_all_selected = false;
             return;
         }
         let here = self.search_pane_id();
@@ -1778,6 +1875,7 @@ impl App {
             Some(pane) if *pane != here => {
                 self.search_query.clear();
                 self.search_pane = None;
+                self.search_all_selected = false;
                 self.help_scroll = 0;
             }
             Some(_) => {}
@@ -1788,7 +1886,11 @@ impl App {
     /// Vim mode of the query panel (`Insert` when there is no query state yet).
     pub fn query_vim_mode(&self) -> VimMode {
         match &self.screen {
-            Screen::Actions(s) => s.results.as_ref().map(|r| r.vim.mode).unwrap_or_default(),
+            Screen::Actions(s) => s
+                .results
+                .as_ref()
+                .map(|r| r.query_editor.mode())
+                .unwrap_or_default(),
             _ => VimMode::Insert,
         }
     }
@@ -1920,6 +2022,7 @@ mod tests {
         assert!(app.auto_connect);
         assert_eq!(app.main_panel_pct, 60);
         assert_eq!(app.control_panel_split_pct, 40);
+        assert_eq!(app.query_bar_extra_rows, 0);
         assert!(!app.is_dragging_resizer);
         assert!(!app.is_dragging_query_select);
         assert_eq!(app.query_inspector_scroll, 0);
@@ -2121,5 +2224,29 @@ mod tests {
         assert_eq!(res.rows[2][user_idx], "charlie");
         assert_eq!(res.rows[2][role_idx], "dev");
         assert_eq!(res.rows[2][env_idx], "dev");
+    }
+
+    #[test]
+    fn query_bar_extra_rows_clamps_within_bounds() {
+        let mut app = App::new(ConnectionConfig::default(), false);
+        assert_eq!(app.query_bar_extra_rows, 0);
+
+        app.adjust_query_bar_rows(3);
+        assert_eq!(app.query_bar_extra_rows, 3);
+
+        app.adjust_query_bar_rows(100);
+        assert_eq!(app.query_bar_extra_rows, 12);
+
+        app.adjust_query_bar_rows(-50);
+        assert_eq!(app.query_bar_extra_rows, -2);
+
+        app.set_query_bar_extra_rows(7);
+        assert_eq!(app.query_bar_extra_rows, 7);
+
+        app.set_query_bar_extra_rows(-10);
+        assert_eq!(app.query_bar_extra_rows, -2);
+
+        app.set_query_bar_extra_rows(99);
+        assert_eq!(app.query_bar_extra_rows, 12);
     }
 }

@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Lightweight SQL syntax highlighting for the query bar. It only decides
-//! *colors*; the text itself is never altered, so cursor math is unaffected.
+//! Lightweight SQL syntax highlighting for the query bar. Maps SQL tokens onto
+//! `edtui::Highlight` ranges using terminal-native ANSI styles from `theme`.
 
-use ratatui::{style::Style, text::Span};
+use edtui::{Highlight, Index2};
+use ratatui::style::Style;
 
 use crate::tui::theme;
 
@@ -188,98 +189,132 @@ fn classify(sql: &str) -> Vec<Class> {
     out
 }
 
-/// Spans for `buf[start..end]`, colored by SQL token. `selection` (byte range
-/// in `buf`) is painted with the text-selection style instead.
-pub fn spans<'a>(
-    buf: &'a str,
-    start: usize,
-    end: usize,
-    selection: Option<(usize, usize)>,
-) -> Vec<Span<'a>> {
-    let classes = classify(buf);
-    let (sel_start, sel_end) = selection.unwrap_or((0, 0));
-    let sel_of = |i: usize| selection.is_some() && i >= sel_start && i < sel_end;
+/// Converts SQL token classifications into inclusive `(row, char_col)`
+/// `edtui::Highlight` ranges.
+pub fn highlights(sql: &str) -> Vec<Highlight> {
+    if sql.is_empty() {
+        return Vec::new();
+    }
+    let classes = classify(sql);
+    let mut out = Vec::new();
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let mut active: Option<(usize, usize, Class)> = None;
 
-    let mut spans = Vec::new();
-    let mut seg_start = start;
-    let mut cur = (classes.get(start).copied(), sel_of(start));
-    for i in start..end {
-        let key = (classes.get(i).copied(), sel_of(i));
-        if key != cur && buf.is_char_boundary(i) {
-            push(&mut spans, buf, seg_start, i, cur);
-            seg_start = i;
-            cur = key;
+    for (byte_idx, ch) in sql.char_indices() {
+        if ch == '\n' {
+            if let Some((start, end, cls)) = active.take() {
+                out.push(Highlight::new(
+                    Index2::new(row, start),
+                    Index2::new(row, end),
+                    cls.style(),
+                ));
+            }
+            row += 1;
+            col = 0;
+            continue;
         }
+        let cls = classes.get(byte_idx).copied().unwrap_or(Class::Plain);
+        match active {
+            Some((start, _, prev)) if prev == cls => {
+                active = Some((start, col, cls));
+            }
+            Some((start, end, prev)) => {
+                out.push(Highlight::new(
+                    Index2::new(row, start),
+                    Index2::new(row, end),
+                    prev.style(),
+                ));
+                active = Some((col, col, cls));
+            }
+            None => {
+                active = Some((col, col, cls));
+            }
+        }
+        col += 1;
     }
-    push(&mut spans, buf, seg_start, end, cur);
-    spans
-}
 
-fn push<'a>(
-    spans: &mut Vec<Span<'a>>,
-    buf: &'a str,
-    from: usize,
-    to: usize,
-    (class, selected): (Option<Class>, bool),
-) {
-    if from >= to {
-        return;
+    if let Some((start, end, cls)) = active {
+        out.push(Highlight::new(
+            Index2::new(row, start),
+            Index2::new(row, end),
+            cls.style(),
+        ));
     }
-    let style = if selected {
-        theme::query_selection_style()
-    } else {
-        class.unwrap_or(Class::Plain).style()
-    };
-    spans.push(Span::styled(&buf[from..to], style));
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn text(spans: &[Span]) -> String {
-        spans.iter().map(|s| s.content.as_ref()).collect()
-    }
+    use edtui::{EditorState, EditorTheme, EditorView, Lines};
+    use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
 
     #[test]
-    fn colors_tokens_without_changing_the_text() {
+    fn highlights_tokens_with_terminal_native_theme_styles() {
         let sql = "SELECT id, 'a''b', 42 FROM t -- tail\nWHERE x = \"c\"";
-        let s = spans(sql, 0, sql.len(), None);
-        assert_eq!(text(&s), sql);
-        let style_of = |needle: &str| {
-            s.iter()
-                .find(|sp| sp.content.contains(needle))
-                .unwrap_or_else(|| panic!("no span with {needle}"))
+        let hl = highlights(sql);
+
+        let style_at = |row: usize, col: usize| {
+            hl.iter()
+                .find(|h| h.contains(&Index2::new(row, col)))
+                .unwrap_or_else(|| panic!("missing highlight at ({row}, {col})"))
                 .style
         };
-        assert_eq!(style_of("SELECT"), Class::Keyword.style());
-        assert_eq!(style_of("'a''b'"), Class::Str.style());
-        assert_eq!(style_of("42"), Class::Number.style());
-        assert_eq!(style_of("-- tail"), Class::Comment.style());
-        assert_eq!(style_of("\"c\""), Class::QuotedIdent.style());
-        assert_eq!(style_of(" id"), Class::Plain.style());
+
+        assert_eq!(style_at(0, 0), Class::Keyword.style()); // SELECT
+        assert_eq!(style_at(0, 7), Class::Plain.style()); // id
+        assert_eq!(style_at(0, 11), Class::Str.style()); // 'a''b'
+        assert_eq!(style_at(0, 19), Class::Number.style()); // 42
+        assert_eq!(style_at(0, 22), Class::Keyword.style()); // FROM
+        assert_eq!(style_at(0, 29), Class::Comment.style()); // -- tail
+        assert_eq!(style_at(1, 0), Class::Keyword.style()); // WHERE
+        assert_eq!(style_at(1, 10), Class::QuotedIdent.style()); // "c"
     }
 
     #[test]
     fn identifiers_containing_keywords_are_not_keywords() {
         let sql = "selected_at from_x";
-        let s = spans(sql, 0, sql.len(), None);
-        assert!(s.iter().all(|sp| sp.style == Class::Plain.style()));
+        let hl = highlights(sql);
+        assert!(hl.iter().all(|h| h.style == Class::Plain.style()));
     }
 
     #[test]
-    fn chunks_and_selection_are_respected() {
-        let sql = "SELECT * FROM orders";
-        // second chunk only, with "FROM" selected
-        let s = spans(sql, 7, sql.len(), Some((9, 13)));
-        assert_eq!(text(&s), "* FROM orders");
-        assert!(
-            s.iter()
-                .any(|sp| sp.content == "FROM" && sp.style == theme::query_selection_style())
-        );
-        // multibyte text never splits mid-character
+    fn multibyte_and_multiline_highlights_align_with_edtui_cells() {
+        use edtui::actions::{Execute, SelectInnerBetween};
+
         let sql = "SELECT 'héllo' FROM t";
-        let s = spans(sql, 0, sql.len(), Some((9, 10)));
-        assert_eq!(text(&s), sql);
+        let mut state = EditorState::new(Lines::from(sql));
+        state.set_highlights(highlights(sql));
+        state.cursor = Index2::new(0, 9);
+        SelectInnerBetween::new('\'', '\'').execute(&mut state);
+
+        let area = Rect::new(0, 0, 30, 1);
+        let mut buf = Buffer::empty(area);
+        EditorView::new(&mut state)
+            .theme(
+                EditorTheme::default()
+                    .base(theme::text_style())
+                    .selection_style(theme::query_selection_style())
+                    .cursor_style(Style::default())
+                    .hide_status_line(),
+            )
+            .render(area, &mut buf);
+
+        assert_eq!(
+            buf.cell((0, 0)).unwrap().fg,
+            theme::sql_keyword_style().fg.unwrap()
+        );
+        // 'héllo' is selected with REVERSED style overriding highlight
+        assert!(
+            buf.cell((8, 0))
+                .unwrap()
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+        assert_eq!(
+            buf.cell((15, 0)).unwrap().fg,
+            theme::sql_keyword_style().fg.unwrap()
+        );
     }
 }

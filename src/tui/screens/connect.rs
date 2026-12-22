@@ -21,6 +21,12 @@ use ratatui::{
 
 use crate::{app::ConnectState, tui::theme};
 
+fn horizontal_scroll_x(label: &str, value: &str, area_width: u16) -> u16 {
+    let total_w =
+        unicode_width::UnicodeWidthStr::width(label) + unicode_width::UnicodeWidthStr::width(value);
+    total_w.saturating_sub(area_width as usize) as u16
+}
+
 pub fn render(frame: &mut Frame, area: Rect, state: &ConnectState, spinner: String) {
     let block = Block::default()
         .title(" lazyTrino — Trino Browser ")
@@ -50,20 +56,29 @@ pub fn render(frame: &mut Frame, area: Rect, state: &ConnectState, spinner: Stri
     let url_field = Paragraph::new(Line::from(vec![
         Span::styled("URL: ", theme::warning_bold_style()),
         Span::styled(&state.url, theme::input_field_style(state.focused == 0)),
-    ]));
+    ]))
+    .scroll((0, horizontal_scroll_x("URL: ", &state.url, chunks[1].width)));
     frame.render_widget(url_field, chunks[1]);
 
     let user_field = Paragraph::new(Line::from(vec![
         Span::styled("User: ", theme::warning_bold_style()),
         Span::styled(&state.user, theme::input_field_style(state.focused == 1)),
-    ]));
+    ]))
+    .scroll((
+        0,
+        horizontal_scroll_x("User: ", &state.user, chunks[2].width),
+    ));
     frame.render_widget(user_field, chunks[2]);
 
     let pass_display: String = state.password.chars().map(|_| '*').collect();
     let pass_field = Paragraph::new(Line::from(vec![
         Span::styled("Pass: ", theme::warning_bold_style()),
-        Span::styled(pass_display, theme::input_field_style(state.focused == 2)),
-    ]));
+        Span::styled(&pass_display, theme::input_field_style(state.focused == 2)),
+    ]))
+    .scroll((
+        0,
+        horizontal_scroll_x("Pass: ", &pass_display, chunks[3].width),
+    ));
     frame.render_widget(pass_field, chunks[3]);
 
     if state.loading {

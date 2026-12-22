@@ -66,6 +66,12 @@ pub fn open_column_modal(app: &mut App) {
 }
 
 pub fn handle_column_modal_key(app: &mut App, key: KeyEvent) -> Option<Command> {
+    if super::query::is_textbox_copy_key(key, true) {
+        if let Some(text) = app.column_modal.as_ref().map(|m| m.search_query.clone()) {
+            super::query::copy_textbox_to_clipboard(app, &text);
+        }
+        return None;
+    }
     let is_searching = app
         .column_modal
         .as_ref()
@@ -272,8 +278,42 @@ pub fn apply_column_modal(app: &mut App) -> Option<Command> {
             .cloned()
             .collect();
 
-        // 2. Adjust selected_col if currently pointing to a hidden column
-        if res
+        // 2. Hop to the column under the modal cursor; if it is hidden, hop to
+        //    the next active column after it (falling back to the closest active one).
+        let target_col_idx = modal
+            .filtered_indices()
+            .get(modal.cursor)
+            .copied()
+            .and_then(|orig_idx| {
+                if !modal.tree_nodes.is_empty() {
+                    modal.tree_nodes.get(orig_idx).map(|n| n.name.as_str())
+                } else {
+                    modal.columns.get(orig_idx).map(|s| s.as_str())
+                }
+            })
+            .and_then(|name| res.columns.iter().position(|c| c == name));
+
+        if let Some(target_idx) = target_col_idx {
+            if !res.hidden_columns.contains(&res.columns[target_idx]) {
+                res.selected_col = target_idx;
+            } else if let Some((next_idx, _)) = res
+                .columns
+                .iter()
+                .enumerate()
+                .skip(target_idx + 1)
+                .find(|(_, c)| !res.hidden_columns.contains(*c))
+            {
+                res.selected_col = next_idx;
+            } else if let Some((prev_idx, _)) = res
+                .columns
+                .iter()
+                .enumerate()
+                .take(target_idx)
+                .rfind(|(_, c)| !res.hidden_columns.contains(*c))
+            {
+                res.selected_col = prev_idx;
+            }
+        } else if res
             .columns
             .get(res.selected_col)
             .is_some_and(|c| res.hidden_columns.contains(c))
@@ -548,5 +588,60 @@ mod tests {
         handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char('a')));
         let m = app.column_modal.as_ref().unwrap();
         assert_eq!(m.selected_columns.len(), 4);
+    }
+
+    #[test]
+    fn test_column_modal_copy_in_search_mode() {
+        let mut app = sample_app_with_results();
+        open_column_modal(&mut app);
+
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char('/')));
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char('s')));
+        handle_column_modal_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), crossterm::event::KeyModifiers::CONTROL),
+        );
+        assert_eq!(app.column_modal.as_ref().unwrap().search_query, "s");
+        assert_eq!(
+            app.copied_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("s")
+        );
+    }
+
+    #[test]
+    fn test_column_modal_enter_hops_to_cursor_col_or_next_active() {
+        // 1. Active column under cursor: hops directly to "amount" (index 2)
+        let mut app = sample_app_with_results();
+        open_column_modal(&mut app);
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char('/')));
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char('a')));
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char('m')));
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Enter)); // exit search
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Enter)); // apply
+        if let Screen::Actions(ref s) = app.screen {
+            assert_eq!(s.results.as_ref().unwrap().selected_col, 2);
+        }
+
+        // 2. Inactive column under cursor: hops to next active column after it
+        let mut app = sample_app_with_results();
+        open_column_modal(&mut app);
+        // Move cursor to "status" (index 1), unselect it, press Enter
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char('g')));
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char('j')));
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char(' ')));
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        if let Screen::Actions(ref s) = app.screen {
+            assert_eq!(s.results.as_ref().unwrap().selected_col, 2); // "amount"
+        }
+
+        // 3. Inactive last column with no active column after it: falls back to previous active
+        let mut app = sample_app_with_results();
+        open_column_modal(&mut app);
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char('G'))); // "created_at" (3)
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Char(' '))); // hide it
+        handle_column_modal_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        if let Screen::Actions(ref s) = app.screen {
+            assert_eq!(s.results.as_ref().unwrap().selected_col, 2); // "amount"
+        }
     }
 }

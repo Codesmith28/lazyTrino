@@ -131,6 +131,9 @@ fn render_results_count_spans(
             crate::app::ColumnFilter::Numeric(num) => {
                 all_filter_strs.push(format!("{c} {} {}", num.op.as_str(), num.raw_value));
             }
+            crate::app::ColumnFilter::Text(tf) => {
+                all_filter_strs.push(format!("{c} {} '{}'", tf.op.as_str(), tf.value));
+            }
             crate::app::ColumnFilter::Values(vals) => {
                 let mut sorted_vals: Vec<_> = vals.iter().cloned().collect();
                 sorted_vals.sort();
@@ -558,9 +561,14 @@ pub fn render_default_results_preview(
             || (state.ddl_loading && state.pending_action.is_some())
             || (state.metadata_loading && state.pending_action.is_some())
         {
+            let scope_label = if table_name.is_empty() {
+                "Ad-hoc SQL"
+            } else {
+                table_name
+            };
             let title = format!(
                 " Preview — {} ({}) ",
-                table_name,
+                scope_label,
                 crate::app::ACTIONS[selected_idx].1
             );
             let block = Block::default()
@@ -607,7 +615,12 @@ pub fn render_placeholder_preview(
     } else {
         ""
     };
-    let title = format!(" Preview — {table_name} ({action_name}) ");
+    let scope_label = if table_name.is_empty() {
+        "Ad-hoc SQL"
+    } else {
+        table_name
+    };
+    let title = format!(" Preview — {scope_label} ({action_name}) ");
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)

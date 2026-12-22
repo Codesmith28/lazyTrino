@@ -38,6 +38,12 @@ pub fn handle_help_modal_key(app: &mut App, key: KeyEvent) -> Option<Command> {
         .unwrap_or(false);
 
     if is_searching {
+        if super::query::is_textbox_copy_key(key, true) {
+            if let Some(text) = app.help_modal.as_ref().map(|m| m.search_query.clone()) {
+                super::query::copy_textbox_to_clipboard(app, &text);
+            }
+            return None;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Enter => {
                 if let Some(ref mut m) = app.help_modal {
@@ -66,6 +72,12 @@ pub fn handle_help_modal_key(app: &mut App, key: KeyEvent) -> Option<Command> {
             _ => None,
         }
     } else {
+        if super::query::is_textbox_copy_key(key, false) {
+            if let Some(text) = app.help_modal.as_ref().map(|m| m.search_query.clone()) {
+                super::query::copy_textbox_to_clipboard(app, &text);
+            }
+            return None;
+        }
         let code = normalize_key_code(key.code);
         if code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             app.should_quit = true;
@@ -130,8 +142,15 @@ pub fn handle_help_modal_key(app: &mut App, key: KeyEvent) -> Option<Command> {
             }
             KeyCode::Char('G') | KeyCode::End => {
                 if let Some(ref mut m) = app.help_modal {
-                    m.scroll = 100;
-                    app.help_scroll = 100;
+                    let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+                    let total = crate::tui::screens::help::wrapped_help_lines(
+                        &m.search_query,
+                        ratatui::layout::Rect::new(0, 0, w, h),
+                    )
+                    .len();
+                    let max_scroll = total.saturating_sub(1);
+                    m.scroll = max_scroll;
+                    app.help_scroll = max_scroll;
                 }
                 None
             }
@@ -187,7 +206,14 @@ mod tests {
         assert_eq!(app.help_scroll, 0);
 
         handle_help_modal_key(&mut app, KeyEvent::from(KeyCode::Char('G')));
-        assert_eq!(app.help_modal.as_ref().unwrap().scroll, 100);
+        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let expected_max = crate::tui::screens::help::wrapped_help_lines(
+            "",
+            ratatui::layout::Rect::new(0, 0, w, h),
+        )
+        .len()
+        .saturating_sub(1);
+        assert_eq!(app.help_modal.as_ref().unwrap().scroll, expected_max);
 
         handle_help_modal_key(&mut app, KeyEvent::from(KeyCode::Char('g')));
         assert_eq!(app.help_modal.as_ref().unwrap().scroll, 0);
@@ -221,5 +247,46 @@ mod tests {
         handle_help_modal_key(&mut app, KeyEvent::from(KeyCode::Esc));
         assert_eq!(app.mode, Mode::Normal);
         assert!(app.help_modal.is_none());
+    }
+
+    #[test]
+    fn test_help_modal_copy_in_search_and_normal_mode() {
+        let mut app = App::new(ConnectionConfig::default(), false);
+        open_help_modal(&mut app);
+
+        handle_help_modal_key(&mut app, KeyEvent::from(KeyCode::Char('/')));
+        handle_help_modal_key(&mut app, KeyEvent::from(KeyCode::Char('f')));
+        handle_help_modal_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(app.help_modal.as_ref().unwrap().search_query, "f");
+        assert_eq!(
+            app.copied_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("f")
+        );
+        assert!(!app.should_quit);
+
+        // Exit search mode: Ctrl+Shift+C copies without quitting; Ctrl+C quits.
+        app.copied_toast = None;
+        handle_help_modal_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        handle_help_modal_key(
+            &mut app,
+            KeyEvent::new(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        );
+        assert_eq!(
+            app.copied_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("f")
+        );
+        assert!(!app.should_quit);
+
+        handle_help_modal_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        assert!(app.should_quit);
     }
 }

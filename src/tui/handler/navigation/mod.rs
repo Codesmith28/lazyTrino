@@ -31,6 +31,7 @@ pub use list::*;
 
 pub fn go_back(app: &mut App) {
     let logged_in = app.trino_client.is_some();
+    let leaving_actions = matches!(app.screen, Screen::Actions(_));
     if !matches!(app.screen, Screen::Help) {
         app.main_panel_pct = 60;
     }
@@ -86,43 +87,52 @@ pub fn go_back(app: &mut App) {
             }))
         }
         Screen::Actions(s) => {
-            let cat = s.catalog.clone();
-            let schema_name = s.schema.clone();
-            app.cached_action_states.insert(
-                (cat.clone(), schema_name.clone(), s.table.clone()),
-                s.clone(),
-            );
-            app.last_selected_action.insert(
-                (cat.clone(), schema_name.clone(), s.table.clone()),
-                s.selected,
-            );
-            let tables = app
-                .tables
-                .get(&(cat.clone(), schema_name.clone()))
-                .cloned()
-                .unwrap_or_default();
-            let idx = tables
-                .iter()
-                .position(|t| t.trim() == s.table.trim())
-                .unwrap_or_else(|| {
-                    app.last_selected_table
-                        .get(&(cat.clone(), schema_name.clone()))
-                        .copied()
-                        .unwrap_or(0)
-                });
-            app.last_selected_table
-                .insert((cat.clone(), schema_name.clone()), idx);
-            Some(Screen::Table(TableState {
-                catalog: cat,
-                schema: schema_name,
-                items: tables,
-                selected: idx,
-            }))
+            if let Some(prev) = app.navigation_stack.pop() {
+                Some(prev)
+            } else {
+                let cat = s.catalog.clone();
+                let schema_name = s.schema.clone();
+                if !s.table.is_empty() {
+                    app.cached_action_states.insert(
+                        (cat.clone(), schema_name.clone(), s.table.clone()),
+                        s.clone(),
+                    );
+                    app.last_selected_action.insert(
+                        (cat.clone(), schema_name.clone(), s.table.clone()),
+                        s.selected,
+                    );
+                }
+                let tables = app
+                    .tables
+                    .get(&(cat.clone(), schema_name.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                let idx = tables
+                    .iter()
+                    .position(|t| t.trim() == s.table.trim())
+                    .unwrap_or_else(|| {
+                        app.last_selected_table
+                            .get(&(cat.clone(), schema_name.clone()))
+                            .copied()
+                            .unwrap_or(0)
+                    });
+                app.last_selected_table
+                    .insert((cat.clone(), schema_name.clone()), idx);
+                Some(Screen::Table(TableState {
+                    catalog: cat,
+                    schema: schema_name,
+                    items: tables,
+                    selected: idx,
+                }))
+            }
         }
         Screen::Connect(_) => None,
     };
 
     if let Some(s) = next {
+        if leaving_actions {
+            app.abort_active_queries();
+        }
         app.clear_mouse_selection();
         app.screen = s;
     }
@@ -760,7 +770,6 @@ pub mod tests {
             is_fetching_next_page: false,
             has_more_rows: false,
             invalid_query_error: None,
-            selection_anchor: None,
             filters: vec![("date".to_string(), "2026-08-06".to_string())],
             total_count: None,
             total_count_loading: false,
@@ -1156,7 +1165,6 @@ pub mod tests {
                 is_fetching_next_page: false,
                 has_more_rows: false,
                 invalid_query_error: None,
-                selection_anchor: None,
                 filters: Vec::new(),
                 total_count: None,
                 total_count_loading: false,
@@ -2314,14 +2322,24 @@ pub mod tests {
             levels_cache: vec![vec!["2026-08-06".to_string()]],
             ..Default::default()
         });
-        // Partitions, with its tree shown in the main viewer
+        for key in ['q', ':'] {
+            let mut app = App::new(config(), false);
+            app.screen = Screen::Actions(drilldown.clone());
+            app.active_panel = ActivePanel::MainViewer;
+            actions_keys(&mut app, KeyEvent::from(KeyCode::Char(key)));
+            assert_eq!(app.mode, Mode::QueryInput, "{key} in drill-down");
+        }
+
+        // Partitions and Schema block blind QueryInput entry
         let mut partitions = drilldown_action_state(vec!["date"]);
-        partitions.selected = 5;
+        partitions.selected = Action::Partitions.index();
+        let mut schema = drilldown_action_state(vec!["date"]);
+        schema.selected = Action::Schema.index();
         let partition_lines = vec!["date=2026-08-06".to_string()];
 
         for (label, state, tree_lines) in [
-            ("drill-down", drilldown, Vec::new()),
             ("partitions tree", partitions, partition_lines),
+            ("schema", schema, Vec::new()),
         ] {
             for key in ['q', ':'] {
                 let mut app = App::new(config(), false);
@@ -2329,7 +2347,7 @@ pub mod tests {
                 app.active_panel = ActivePanel::MainViewer;
                 app.partition_tree_lines = tree_lines.clone();
                 actions_keys(&mut app, KeyEvent::from(KeyCode::Char(key)));
-                assert_eq!(app.mode, Mode::QueryInput, "{key} in {label}");
+                assert_eq!(app.mode, Mode::Normal, "{key} blocked in {label}");
             }
         }
     }

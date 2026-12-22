@@ -40,8 +40,11 @@ pub(in crate::tui) fn ui(frame: &mut Frame, app: &App) {
 
     let is_in_table = matches!(effective_screen, Screen::Actions(_));
 
-    let outer_chunks =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(7)]).split(frame.area());
+    let outer_chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(app.bottom_panel_height_clamped(frame.area().height)),
+    ])
+    .split(frame.area());
     let bottom_chunks =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(outer_chunks[1]);
 
@@ -53,13 +56,7 @@ pub(in crate::tui) fn ui(frame: &mut Frame, app: &App) {
             let search_active =
                 matches!(app.mode, Mode::Search) && !matches!(app.screen, Screen::Help);
             let inner_w = outer_chunks[0].width.saturating_sub(2).max(1) as usize;
-            let search_height = if search_active {
-                let total_chars = 3 + app.search_query.len();
-                let lines = total_chars.div_ceil(inner_w);
-                (lines as u16 + 2).clamp(3, 8)
-            } else {
-                3
-            };
+            let search_height = search_bar_height(&app.search_query, inner_w, search_active);
 
             let left_chunks = Layout::vertical([
                 Constraint::Length(search_height),
@@ -110,26 +107,22 @@ pub(in crate::tui) fn ui(frame: &mut Frame, app: &App) {
             _ => 0,
         };
 
-        let query_height = if query_active {
-            let total_chars = 7 + match effective_screen {
-                Screen::Actions(a) => {
-                    let is_partitions_or_schema = matches!(
-                        crate::app::ACTIONS.get(a.selected).map(|(_, _, act)| act),
-                        Some(crate::app::Action::Partitions | crate::app::Action::Schema)
-                    );
-                    if !is_partitions_or_schema && let Some(ref r) = a.results {
-                        r.query_buffer.len()
-                    } else {
-                        a.query_buffer.len()
-                    }
+        let query_buf = match effective_screen {
+            Screen::Actions(a) => {
+                let is_partitions_or_schema = matches!(
+                    crate::app::ACTIONS.get(a.selected).map(|(_, _, act)| act),
+                    Some(crate::app::Action::Partitions | crate::app::Action::Schema)
+                );
+                if !is_partitions_or_schema && let Some(ref r) = a.results {
+                    r.query_buffer.as_str()
+                } else {
+                    a.query_buffer.as_str()
                 }
-                _ => 0,
-            };
-            let lines = total_chars.div_ceil(inner_w);
-            (lines as u16 + 2).clamp(3, 7)
-        } else {
-            3
+            }
+            _ => "",
         };
+        let query_height =
+            query_bar_height_with_extra(query_buf, inner_w, query_active, app.query_bar_extra_rows);
 
         let preview_chunks = Layout::vertical([
             Constraint::Length(query_height),
@@ -163,7 +156,8 @@ pub(in crate::tui) fn ui(frame: &mut Frame, app: &App) {
         if selected_idx < crate::app::ACTIONS.len() {
             let action = &crate::app::ACTIONS[selected_idx].2;
             let table_name = match effective_screen {
-                Screen::Actions(a) => a.table.as_str(),
+                Screen::Actions(a) if !a.table.is_empty() => a.table.as_str(),
+                Screen::Actions(_) => "Ad-hoc SQL",
                 _ => "",
             };
             let (is_metadata_loading, is_ddl_loading, has_pending_action) = match effective_screen {

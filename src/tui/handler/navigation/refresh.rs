@@ -56,11 +56,14 @@ fn refresh_action(s: &mut ActionState) -> Command {
     s.auto_split_scope = None;
     let action = ACTIONS.get(s.selected).map(|(_, _, a)| *a);
     let (catalog, schema, table) = (s.catalog.clone(), s.schema.clone(), s.table.clone());
-    let mut commands = vec![Command::FetchTableMetadata {
-        catalog: catalog.clone(),
-        schema: schema.clone(),
-        table: table.clone(),
-    }];
+    let mut commands = Vec::new();
+    if !(table.is_empty() && s.custom_sql.is_some()) {
+        commands.push(Command::FetchTableMetadata {
+            catalog: catalog.clone(),
+            schema: schema.clone(),
+            table: table.clone(),
+        });
+    }
 
     if let Some(dd) = s.drilldown.as_mut() {
         // Counts are fetched again along with the level.

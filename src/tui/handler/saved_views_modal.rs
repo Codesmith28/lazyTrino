@@ -221,6 +221,13 @@ pub fn close_save_view_prompt(app: &mut App) {
 }
 
 pub fn handle_save_view_prompt_key(app: &mut App, key: KeyEvent) -> Option<Command> {
+    if super::query::is_textbox_copy_key(key, false) {
+        if let Some(text) = app.save_view_prompt.as_ref().map(|p| p.name_input.clone()) {
+            super::query::copy_textbox_to_clipboard(app, &text);
+        }
+        return None;
+    }
+
     let code = navigation::normalize_key_code(key.code);
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
@@ -707,5 +714,49 @@ mod tests {
         );
         assert_eq!(v.grid.hidden_columns, vec!["secret"]);
         assert_eq!(v.connection.as_deref(), Some("https://trino.example"));
+    }
+
+    #[test]
+    fn save_view_prompt_copy_with_native_chords_without_quitting() {
+        let mut app = make_test_app();
+        app.save_view_prompt = Some(crate::app::SaveViewPromptState {
+            name_input: "my_saved_view".into(),
+            view: sample_view("v1", "my_saved_view"),
+        });
+        app.mode = Mode::SaveViewPrompt;
+
+        handle_save_view_prompt_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER),
+        );
+        assert_eq!(
+            app.save_view_prompt.as_ref().unwrap().name_input,
+            "my_saved_view"
+        );
+        assert_eq!(
+            app.copied_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("my_saved_view")
+        );
+        assert!(!app.should_quit);
+
+        app.copied_toast = None;
+        handle_save_view_prompt_key(
+            &mut app,
+            KeyEvent::new(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        );
+        assert_eq!(
+            app.copied_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("my_saved_view")
+        );
+        assert!(!app.should_quit);
+
+        handle_save_view_prompt_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        assert!(app.should_quit);
     }
 }
