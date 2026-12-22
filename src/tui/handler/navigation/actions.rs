@@ -787,7 +787,7 @@ pub fn actions_keys(app: &mut App, key: KeyEvent) -> Option<Command> {
                             }
                             None
                         }
-                        KeyCode::Char('F') | KeyCode::Char('f') => {
+                        KeyCode::Char('F') => {
                             if s.results.is_some() {
                                 return crate::tui::handler::filter_modal::open_filter_modal(app);
                             }
